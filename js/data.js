@@ -45,6 +45,14 @@ const DATA = {
 
   blogPosts: [
     {
+      slug: "cortisol-energy-state-estimation",
+      title: "Estimating a Hidden Energy State from Cortisol Pulses",
+      date: "2026-11-12",
+      excerpt: "Tracking a hidden energy state from cortisol secretory pulses and continuous signals with Expectation-Maximization state-space filters — how the filter works, what pulse amplitudes and continuous features add, why it can fail to converge or overfit, and how to identify which filter produced a given state.",
+      tags: ["Signal Processing", "Biomedical", "MATLAB"],
+      category: "Technical"
+    },
+    {
       slug: "tinygpt-tinystories",
       title: "Training a TinyGPT on TinyStories",
       date: "2026-10-25",

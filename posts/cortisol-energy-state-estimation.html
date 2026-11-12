@@ -1,0 +1,518 @@
+<p>Estimating a hidden energy state from cortisol secretory pulses and continuous physiological signals &mdash; how an Expectation-Maximization state-space filter works, what pulse amplitudes and continuous features add, why the algorithm can fail to converge or overfit, and how to work out which filter and features produced a given state.</p>
+
+<p>The cortisol pulses used here are the kind recovered by deconvolution, as in an <a href="post.html?slug=cortisol-deconvolution">earlier post on deconvolving cortisol measurements</a>.</p>
+
+<h2>What goes into the filter?</h2>
+
+<p>The cortisol pulses are represented as a marked point process (MPP), which considers both the occurrence (0 or 1) and amplitude of the pulse. The filter assumes that the impulse probability and amplitude of the pulses increase as the energy state increases. Each subject's data contains:</p>
+
+<ul>
+  <li><strong>mpp:</strong> Marked point process (MPP) feature. 0 indicates no pulse occurred at the time point.</li>
+  <li><strong>cortisol:</strong> Continuous cortisol concentration corresponding to the MPP feature.</li>
+  <li><strong>cont_envelope_lower:</strong> Lower envelope of the cortisol concentration signal.</li>
+  <li><strong>cont_envelope_upper:</strong> Upper envelope of the cortisol concentration signal.</li>
+  <li><strong>cont_sleep:</strong> Step function indicating when the subject is awake (1) or asleep (&minus;1).</li>
+  <li><strong>cont_meal:</strong> Continuous function indicating meal intake.</li>
+</ul>
+
+<p>Five filters are used, depending on which features are fed in: <strong>1 MPP</strong> (pulse times and amplitudes), <strong>1 Binary</strong> (pulse times only), <strong>1 Binary + 1 Continuous</strong>, <strong>1 MPP + 1 Continuous</strong> and <strong>1 Binary + 2 Continuous</strong>. A continuous feature r<sub>k</sub> is modelled as an affine function of the state under Gaussian noise, r<sub>k</sub> = r<sub>0</sub> + r<sub>1</sub>x<sub>k</sub> + &epsilon;<sub>k</sub>.</p>
+
+<h2>How does the filter estimate the state?</h2>
+
+<p>Using Expectation-Maximization Algorithm, to mathematically derive estimated state x<sub>smth</sub>.</p>
+
+<p class="code-file">filter_one_mpp.m</p>
+<pre><code>    ve(1) = 5e-3;
+    x_smth(1) = 0;
+    r0(1) = 0.003;
+    r1(1) = 0.001;
+    vr(1) = 0.002;
+    b0 = log(base_prob / (1 - base_prob));</code></pre>
+
+<h3>Forward pass (predict and update)</h3>
+
+<p>For time step k from 1 to K, calculate the predicted state and variance and then update based on current observation.</p>
+
+<p><strong>Prediction:</strong> predicts current state (x<sub>pred</sub>(k)) and variance (v<sub>pred</sub>(k)) using updated state from previous time step (k&minus;1) and current process noise variance v<sub>e</sub>.</p>
+
+<blockquote>x<sub>pred</sub>(k) = x<sub>updt</sub>(k&minus;1)<br>
+v<sub>pred</sub>(k) = v<sub>updt</sub>(k&minus;1) + v<sub>e</sub><sup>(m)</sup><br>
+for k = 1, &nbsp; x<sub>pred</sub>(1) = x<sub>smth</sub>(1); &nbsp; v<sub>pred</sub>(1) = 2 &times; v<sub>e</sub></blockquote>
+
+<p><strong>Update:</strong> updates the prediction by incorporating observation at time k. n<sub>k</sub> &isin; {0, 1} &rarr; pulse absence or presence, z<sub>k</sub> (or r<sub>k</sub>) &rarr; continuous amplitude of pulse occurred.</p>
+
+<p>x<sub>updt</sub> &rarr; locating posterior via Newton Raphson method. Iteratively, updates guess</p>
+
+<blockquote>x<sub>i+1</sub> = x<sub>i</sub> &minus; f(x) / f&prime;(x) &nbsp;&nbsp; until convergence &nbsp; x<sub>i+1</sub> &minus; x<sub>i</sub> &lt; 10<sup>&minus;14</sup></blockquote>
+
+<p>Objective function f(x<sub>i</sub>) &rarr; depends on binary marker n<sub>k</sub>.</p>
+
+<p>If n<sub>k</sub> = 0:</p>
+
+<blockquote>f(x<sub>i</sub>) = x<sub>i</sub> &minus; x<sub>pred</sub> &minus; v<sub>pred</sub> (n<sub>k</sub> &minus; e<sup>b<sub>0</sub>+x<sub>i</sub></sup> / (1 + e<sup>b<sub>0</sub>+x<sub>i</sub></sup>))<br>
+f&prime;(x) = 1 + v<sub>pred</sub> e<sup>b<sub>0</sub>+x<sub>i</sub></sup> / (1 + e<sup>b<sub>0</sub>+x<sub>i</sub></sup>)<sup>2</sup></blockquote>
+
+<p>If n<sub>k</sub> = 1, with scaling constant C = v<sub>pred</sub> / (r<sub>1</sub><sup>2</sup>v<sub>pred</sub> + v<sub>r</sub>):</p>
+
+<blockquote>f(x<sub>i</sub>) = x<sub>i</sub> &minus; x<sub>pred</sub> &minus; C[ r<sub>1</sub>(z<sub>k</sub> &minus; r<sub>0</sub> &minus; r<sub>1</sub>x<sub>pred</sub>) + v<sub>r</sub>(n<sub>k</sub> &minus; 1 / (1 + e<sup>&minus;(b<sub>0</sub>+x<sub>i</sub>)</sup>)) ]<br>
+f&prime;(x) = 1 + C v<sub>r</sub> e<sup>b<sub>0</sub>+x<sub>i</sub></sup> / (1 + e<sup>b<sub>0</sub>+x<sub>i</sub></sup>)<sup>2</sup></blockquote>
+
+<p class="code-file">filter_one_mpp.m</p>
+<pre><code>        for k = 1:K
+
+            if (k == 1)
+                x_pred(k) = x_smth(1);
+                v_pred(k) = ve(m) + ve(m);
+            else
+                x_pred(k) = x_updt(k - 1);
+                v_pred(k) = v_updt(k - 1) + ve(m);
+            end
+            x_updt(k) = get_posterior_mode(x_pred(k), v_pred(k), r(k), r0(m), r1(m), vr(m), b0, n(k));
+            p_updt(k) = 1 / (1 + exp((-1) * (b0 + x_updt(k))));
+
+            if (n(k) == 0)
+                v_updt(k) = 1 / ((1 / v_pred(k)) + p_updt(k) * (1 - p_updt(k)));
+            elseif (n(k) == 1)
+                v_updt(k) = 1 / ((1 / v_pred(k)) + ((r1(m) ^ 2) / vr(m)) + p_updt(k) * (1 - p_updt(k)));
+            end
+        end</code></pre>
+
+<p class="code-file">filter_one_mpp.m</p>
+<pre><code>    for i = 1:(M - 1)
+        if (n == 0)
+            C = v_pred;
+            f(i) = it(i) - x_pred - C * (n - exp(b0 + it(i)) / (1 + exp(b0 + it(i))));
+            df(i) = 1 + C * exp(b0 + it(i)) / (1 + exp(b0 + it(i))) ^ 2;
+        elseif (n == 1)
+            C = v_pred / ((r1 ^ 2) * v_pred + vr);
+            f(i) = it(i) - x_pred - C * (r1 * (z - r0 - r1 * x_pred) + vr * (n - (1 / (1 + exp((-1) * (b0 + it(i)))))));
+            df(i) = 1 + C * vr * exp(b0 + it(i)) / ((1 + exp(b0 + it(i))) ^ 2);
+        end
+
+        it(i + 1)  = it(i) - f(i) / df(i);
+
+        if abs(it(i + 1) - it(i)) &lt; 1e-14
+            y = it(i + 1);
+            return
+        end
+    end</code></pre>
+
+<h3>Backward pass</h3>
+
+<p>Runs backward from k = K&minus;1 to 1, compute final smoothed state incorporating future data points. Initializes</p>
+
+<blockquote>x<sub>smth</sub>(K) = x<sub>updt</sub>(K) &nbsp;&nbsp; v<sub>smth</sub>(K) = v<sub>updt</sub>(K)</blockquote>
+
+<p>compute smooth gain matrix A<sub>k</sub></p>
+
+<blockquote>A<sub>k</sub> = v<sub>updt</sub>(k) / v<sub>pred</sub>(k+1)</blockquote>
+
+<p>Finally,</p>
+
+<blockquote>x<sub>smth</sub>(k) = x<sub>updt</sub>(k) + A<sub>k</sub>(x<sub>smth</sub>(k+1) &minus; x<sub>pred</sub>(k+1))<br>
+v<sub>smth</sub>(k) = v<sub>updt</sub>(k) + A<sub>k</sub><sup>2</sup>(v<sub>smth</sub>(k+1) &minus; v<sub>pred</sub>(k+1))</blockquote>
+
+<p class="code-file">filter_one_mpp.m</p>
+<pre><code>        x_smth(K) = x_updt(K);
+        v_smth(K) = v_updt(K);
+        W(K) = v_smth(K) + (x_smth(K) ^ 2);
+
+        A(1:(end - 1)) = v_updt(1:(end - 1)) ./ v_pred(2:end);
+
+        for k = (K - 1):(-1):1
+            x_smth(k) = x_updt(k) + A(k) * (x_smth(k + 1) - x_pred(k + 1));
+            v_smth(k) = v_updt(k) + (A(k) ^ 2) * (v_smth(k + 1) - v_pred(k + 1));
+
+            CW(k) = A(k) * v_smth(k + 1) + x_smth(k) * x_smth(k + 1);
+            W(k) = v_smth(k) + (x_smth(k) ^ 2);
+        end</code></pre>
+
+<h3>Maximization step</h3>
+
+<p>Updating linear coefficients r<sub>0</sub> baseline offset and r<sub>1</sub> scaling factor</p>
+
+<blockquote>[ r<sub>0</sub><sup>(m+1)</sup> ; r<sub>1</sub><sup>(m+1)</sup> ] = [ K<sub>pt</sub> &nbsp; &sum;x<sub>smth</sub> ; &sum;x<sub>smth</sub> &nbsp; &sum;W ]<sup>&minus;1</sup> [ &sum;z ; &sum;z&middot;x<sub>smth</sub> ]<br>
+W = v<sub>smth</sub> + x<sub>smth</sub><sup>2</sup></blockquote>
+
+<p><strong>Updating Observation Noise Variance:</strong> Using new linear coefficients, update noise variance v<sub>r</sub> only where pulses occurred.</p>
+
+<blockquote>v<sub>r</sub> = (1/K<sub>pt</sub>) [ &sum;z<sup>2</sup> + K<sub>pt</sub>(r<sub>0</sub>)<sup>2</sup> + r<sub>1</sub><sup>2</sup>&sum;W &minus; 2r<sub>0</sub>&sum;z &minus; 2r<sub>1</sub>&sum;x<sub>smth</sub>&middot;z + 2r<sub>0</sub>r<sub>1</sub>&sum;x<sub>smth</sub> ]</blockquote>
+
+<p class="code-file">filter_one_mpp.m</p>
+<pre><code>function y = get_maximum_variance(z, r0, r1, W, x_smth, pt)
+
+    x_smth = x_smth(pt);
+    W = W(pt);
+    z = z(pt);
+    K = length(pt);
+
+    y = (z * z' + K * (r0 ^ 2) + (r1 ^ 2) * sum(W) ...
+        - 2 * r0 * sum(z) - 2 * r1 * dot(x_smth, z) + 2 * r0 * r1 * sum(x_smth)) / K;
+end
+
+function y = get_linear_parameters(x_smth, W, z, pt)
+
+    x_smth = x_smth(pt);
+    W = W(pt);
+    z = z(pt);
+    K = length(pt);
+
+    y = [K sum(x_smth); sum(x_smth) sum(W)] \ [sum(z); sum(z .* x_smth)];
+
+end</code></pre>
+
+<p><strong>Updating Process Noise Variance</strong> &rarr; how much hidden state organically drifts across entire dataset.</p>
+
+<blockquote>CW<sub>k</sub> = A<sub>k</sub>v<sub>smth</sub>(k+1) + x<sub>smth</sub>(k)x<sub>smth</sub>(k+1)<br>
+v<sub>e</sub><sup>(m+1)</sup> = (1/K)( &sum;<sub>k=2</sub><sup>K</sup> W<sub>k</sub> + &sum;<sub>k=1</sub><sup>K&minus;1</sup> W<sub>k</sub> &minus; 2&sum;<sub>k=1</sub><sup>K&minus;1</sup> CW<sub>k</sub> )</blockquote>
+
+<p><strong>Convergence Check:</strong> After updating four parameters r<sub>0</sub>, r<sub>1</sub>, v<sub>r</sub>, v<sub>e</sub></p>
+
+<blockquote>mean_dev = mean( | [v<sub>e</sub><sup>(m+1)</sup>, r<sub>0</sub><sup>(m+1)</sup>, r<sub>1</sub><sup>(m+1)</sup>, v<sub>r</sub><sup>(m+1)</sup>] &minus; [v<sub>e</sub><sup>(m)</sup>, r<sub>0</sub><sup>(m)</sup>, r<sub>1</sub><sup>(m)</sup>, v<sub>r</sub><sup>(m)</sup>] | )<br>
+mean_dev &lt; tolerance limit &rArr; converge</blockquote>
+
+<p class="code-file">filter_one_mpp.m</p>
+<pre><code>            R = get_linear_parameters(x_smth, W, r, pt);
+
+            if R(2, 1) &gt; 0
+                r0(m + 1) = R(1, 1);
+                r1(m + 1) = R(2, 1);
+                vr(m + 1) = get_maximum_variance(r, r0(m + 1), r1(m + 1), W, x_smth, pt);
+            else
+                ...
+                break;
+
+            end
+
+            ve(m + 1) = (sum(W(2:end)) + sum(W(1:(end - 1))) - 2 * sum(CW)) / K;
+
+            mean_dev = mean(abs([ve(m + 1) r0(m + 1) r1(m + 1) vr(m + 1)] - [ve(m) r0(m) r1(m) vr(m)]));
+
+            if mean_dev &lt; tol
+                ...
+                fprintf('Converged at m = %d\n\n', m);
+                break;</code></pre>
+
+<p>The High Energy Index (HEI) is computed from the smoothed state and its variance:</p>
+
+<p class="code-file">filter_one_mpp.m</p>
+<pre><code>    certainty = 1 - normcdf(prctile(x_smth, 50) * ones(1, length(x_smth)), x_smth, sqrt(v_smth));</code></pre>
+
+<h2>How does the state relate to the pulses?</h2>
+
+<figure>
+  <img src="img/state-estimation/fig-mpp-filter.png" alt="Five stacked panels over 1440 minutes for Subject 1 with the 1 MPP filter: cortisol concentration with sawtooth rises at each pulse; pulse amplitudes as stems with the estimated amplitude as a dashed red curve; the estimated state with a cyan 95 percent confidence band, high near the start, lowest between about 450 and 850 minutes, and rising again after 1000 minutes; the pulse probability with a pink band; and the High Energy Index, near 1 early, near 0 mid-day, and rising to about 0.5 to 0.7 later.">
+  <figcaption>1 MPP filter on Subject 1: cortisol, pulses, estimated state, pulse probability and High Energy Index.</figcaption>
+</figure>
+
+<p>With every pulse a high energy state is observed, because both probability of pulse at minute k, p<sub>k</sub> and the pulse amplitude, r<sub>k</sub> increase with the hidden energy state, x<sub>k</sub>; the smoothed state observes small or large local peaks at each pulse depending on the amplitude of the pulse. In period, where there are no pulses, the state observes low energy state due a drift down.</p>
+
+<p>A sequence of large peaks therefore produces peaks and long gaps produce valleys, during the first 200 minutes of the days, a large collection of pulses is observed which gives the days highest state, followed by a near-empty state in between 450 minutes and 850 minutes and the pulses from about 1000 minutes help it rise back.</p>
+
+<p>The pulse amplitude clearly shapes the state estimate, as the pulse times correlate the state with the pulse amplitude by 0.87.</p>
+
+<p>As the smoother state uses the future and past inputs, it rises before the pulses.</p>
+
+<p>The upper-bound and lower-bound of the confidence interval is closer near the pulses and widens through long gaps, where there are less pulses.</p>
+
+<h2>Does the pulse amplitude matter? MPP vs Binary filter</h2>
+
+<p>The binary filter uses only whether a pulse occurred, not its size.</p>
+
+<figure>
+  <img src="img/state-estimation/fig-mpp-vs-binary.png" alt="Estimated states for Subject 2 over 1440 minutes with shaded 95 percent confidence intervals. The 1 MPP filter state (blue) varies gently between about -0.4 and 0.55; the 1 Binary filter state (orange) has the same peaks and dips but swings about twice as far, between about -0.9 and 1.05, with a much wider confidence band. Pulse times are marked along the bottom.">
+  <figcaption>Subject 2: estimated states from the 1 MPP and 1 Binary filters (shaded: 95% CI).</figcaption>
+</figure>
+
+<p>The Binary state and the MPP state have a correlation of 0.963, implying that both the filters have the same peaks and dips, clearly indicative that the pulse timing drives both the filters, although the size differs but it has no influence in identifying the pulse timings.</p>
+
+<p>The binary state swings nearly twice and process noise fitted four times larger than the MPP state, clearly indicative of the faster variations of the hidden state in the binary filter. The binary filter has wider confidence intervals, since it uses only the pulse timings as an input vector.</p>
+
+<p>It is assumed that when a large pulse occurs, a high energy state is observed and no pulses, low energy state but when the pulse amplitude doesn't follow the energy state, the model assumption fail, in that case, dropping them gives a better estimate at the cost of precision, which is why for the Subject 2, the MPP Filter doesn't converge but the Binary Filter does.</p>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Measure</th><th class="num">1 MPP</th><th class="num">1 Binary</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>State Range</td><td class="num">&minus;0.397 to 0.560</td><td class="num">&minus;0.933 to 1.051</td></tr>
+    <tr><td>HEI Range</td><td class="num">0.227 to 0.826</td><td class="num">0.168 to 0.936</td></tr>
+    <tr><td>Mean 95% CI Width</td><td class="num">2.25</td><td class="num">3.24</td></tr>
+    <tr><td>Process noise v<sub>e</sub></td><td class="num">0.0050</td><td class="num">0.0200</td></tr>
+  </tbody>
+</table>
+</div>
+
+<h2>What does a continuous feature add?</h2>
+
+<p>To test this, a continuous feature is simulated from the 1 MPP state with r<sub>0</sub> = 5, r<sub>1</sub> = 15 and noise variance v<sub>r</sub> = 3, and then fed to the 1 Binary + 1 Continuous filter alongside the pulse times.</p>
+
+<p class="code-file">Problem3.m</p>
+<pre><code>sim_r0 = 5;
+sim_r1 = 15;
+sim_vr = 3;
+rng(2026);
+x_A  = results_A.state;
+cont = sim_r0 + sim_r1 * x_A + sqrt(sim_vr) * randn(size(x_A));</code></pre>
+
+<figure>
+  <img src="img/state-estimation/fig-simulated-feature.png" alt="Subject 3 over 1440 minutes: the simulated continuous feature r_k = 5 + 15 x_k + epsilon_k as a noisy orange trace on the left axis, overlaid with the smooth blue 1 MPP state on the right axis; the noisy trace follows the state's two broad peaks near 120 and 950 minutes and its trough near 560 minutes.">
+  <figcaption>Subject 3: the simulated continuous feature and the 1 MPP state it was generated from.</figcaption>
+</figure>
+
+<figure>
+  <img src="img/state-estimation/fig-bin-cont-vs-mpp.png" alt="Subject 3 estimated states with 95 percent confidence bands: the 1 MPP state (blue) is smooth with a wide band, while the 1 Binary plus 1 Continuous state (orange) follows the same broad shape on a larger scale but is very jagged, tracking the noise of the simulated feature, with a near-zero-width band.">
+  <figcaption>Subject 3: 1 MPP vs 1 Binary + 1 Continuous estimated states (shaded: 95% CI).</figcaption>
+</figure>
+
+<p>The Binary Filter with the Continuous Feature reproduces the shape of pulses and follows the MPP Filter but also the noise that comes with the simulated feature and differs a bit.</p>
+
+<p>Binary Filter + 1 Continuous Filter is over-confident as it assumes almost a noise-free filter with the mean confidence width of 0.039, whereas MPP filter has 2.26.</p>
+
+<p>There is an abrupt jump in the High Energy Index between 0 and 1 instead of a gradual progression, but it still correlates with the High Energy Index of MPP Filter by a value of 0.887.</p>
+
+<p>The raw values of r<sub>0</sub> and r<sub>1</sub> are far apart from the true values 5 and 15, but that's because they are on a different state scale. By using Linear Regression and mapping the hidden state scale of Binary Filter + 1 Continuous Filter on MPP Filter, gives the r<sub>0</sub> ~ 5.08 and r<sub>1</sub> ~ 15.1, which is close to the true values but the real error lies in noise variance, where the real error is 0.002 and the true value is 3, this noise is observed by the state estimate which explains the noise jiggles, large process noise and assumption of noise-free filter.</p>
+
+<h3>Measuring the fit with R&sup2;</h3>
+
+<p>Both states are z-scored to the same mean and standard deviation before computing the coefficient of determination.</p>
+
+<p class="code-file">r_squared.m</p>
+<pre><code>function R2 = r_squared(y_true, y_pred)
+    y_true = y_true(:); y_pred = y_pred(:);
+    SS_res = sum((y_true - y_pred).^2);
+    SS_tot = sum((y_true - mean(y_true)).^2);
+    R2 = 1 - SS_res / SS_tot;
+end</code></pre>
+
+<p>After z-scoring both states, R&sup2; = 0.9247, which is a reasonable fit but the large value of process noise and difference between the noise variance of the real and true values, which is observed by the state indicates a wrong solution.</p>
+
+<h2>Why do the initial guesses matter?</h2>
+
+<p>The Expectation-Maximization algorithm is only guaranteed to converge to a local optimum, so the starting parameter guesses can change where it ends up.</p>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Parameter</th><th class="num">Original guess</th><th class="num">New guess</th><th>Justification</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>v<sub>e</sub>(1)</td><td class="num">0.05</td><td class="num">0.005</td><td>MPP Filter's fit gave v<sub>e</sub> &asymp; 0.005; thus consider using the process noise from the first iteration.</td></tr>
+    <tr><td>r<sub>0</sub>(1)</td><td class="num">0.1</td><td class="num">mean(r)</td><td>The state is centred near zero, so the intercept should be close to the feature's mean.</td></tr>
+    <tr><td>r<sub>1</sub>(1)</td><td class="num">r(1)</td><td class="num">std(r)</td><td>For a unit-scale state, the slope is of the order of the feature's spread; r(1) is a single noisy sample.</td></tr>
+    <tr><td>v<sub>r</sub>(1)</td><td class="num">0.002</td><td class="num">var(r)/2</td><td>The original says the feature is almost noise-free; var(r)/2 makes no such assumption (half signal, half noise).</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p class="code-file">filter_one_bin_one_cont.m (original)</p>
+<pre><code>    ve(1) = 0.05;
+    x_smth(1) = 0;
+    r0(1) = 0.1;
+    r1(1) = r(1);
+    vr(1) = 0.002;</code></pre>
+
+<p class="code-file">filter_one_bin_one_cont_P3F.m (new initial guesses)</p>
+<pre><code>    ve(1) = 0.005;
+    x_smth(1) = 0;
+    r0(1) = mean(r);
+    r1(1) = std(r);
+    vr(1) = var(r) / 2;</code></pre>
+
+<p>The algorithm converged at a value of m = 1817, with an r<sub>0</sub> value of 6.83, an r<sub>1</sub> value of 7.18, and a noise variance of 2.844, the process variance is 0.00126; the R&sup2; is 0.9973 in comparison to the MPP Filter and HEI correlates to 0.917; again using linear regression, and mapping on MPP Filter's scale, the r<sub>0</sub> and the r<sub>1</sub> values are about 5.08 and 15.1.</p>
+
+<figure>
+  <img src="img/state-estimation/fig-initial-guesses.png" alt="Subject 3 standardised states over 1440 minutes: the 1 MPP state (blue), the 1 Binary plus 1 Continuous state with original guesses (thin, noisy gray, R-squared 0.925), and with new guesses (orange, R-squared 0.997), which lies almost on top of the blue curve.">
+  <figcaption>Subject 3: standardised states with the original and the new initial guesses.</figcaption>
+</figure>
+
+<p>Changing v<sub>r</sub> was decisive, as the initial guess assumes the v<sub>r</sub> to be 0.002, which implies that the filter is noise-free. Thus, the filter follows every sample of the continuous feature, that made the residuals tiny, which kept the final value of v<sub>r</sub> after M-step tiny, and below the tolerance level, resulting in stoppage but an incorrect local optimum. The state included the simulated noise, starting v<sub>r</sub> at var(r)/2 ensures that filter makes no assumption and smooths across samples.</p>
+
+<h2>Why can the MPP filter fail to converge?</h2>
+
+<figure>
+  <img src="img/state-estimation/fig-mpp-no-convergence.png" alt="1 MPP filter on Subject 4: the cortisol and pulse-amplitude panels show data, but the estimated state, pulse probability and High Energy Index panels are empty because the estimate became undefined.">
+  <figcaption>1 MPP filter on Subject 4: the state, probability and HEI panels are empty because the estimate degenerates.</figcaption>
+</figure>
+
+<p>No, the MPP Filter never met the set convergence tolerance and it drifted to a value that's degenerate rather than a meaningful local optimum.</p>
+
+<p>MPP gives only 15&ndash;21 pulses throughout the day, and with this limited information and likelihood constant, the EM algorithm drifts towards the boundaries.</p>
+
+<p>Subject 4 has 21 pulses, which are evenly spaced. A nearly constant pulse rate implies a constant state, so each m-step shrinks the process variance till it reaches 0. A regular pulse timing drives the v<sub>e</sub> to 0.</p>
+
+<p>With the state constant, amplitude spread can only be explained by the exploding slope r<sub>1</sub> and the compensating intercept, r<sub>0</sub>. As the process noise tends to 0, smoothed variance tends to 0 and state is flat, the matrix becomes singular and state NaN.</p>
+
+<p>The model assumes that higher pulse implies higher state, which failed in case of Subject 2 and 3, resulting in early stopping because slope stopped being positive, the amplitudes had no influence on pulse timings, the same weakness appears in subject 4 as well.</p>
+
+<h2>How much should the state trust a continuous signal?</h2>
+
+<p>Adding the cortisol concentration as a continuous feature to the MPP filter gives it far more information.</p>
+
+<figure>
+  <img src="img/state-estimation/fig-mpp-cont-cortisol.png" alt="1 MPP plus 1 Continuous filter on Subject 4 with cortisol as the continuous feature: panels show cortisol, pulse amplitudes with the estimated amplitude curve, cortisol s_k with its predicted value as a red dashed curve tracking it closely, the estimated state with a narrow band, the pulse probability, and the High Energy Index, which is 1 early, drops to 0 between about 450 and 1150 minutes, and returns to 1.">
+  <figcaption>1 MPP + 1 Continuous filter on Subject 4, with cortisol as the continuous feature.</figcaption>
+</figure>
+
+<p>The state fits the cortisol signal much better than the pulses because the cortisol feature is observed every minute and has about 1,440 samples, whereas the MPP gives just 21 events. So, the continuous signal dominates the likelihood.</p>
+
+<p>R&sup2; of the predicted cortisol against cortisol: 0.942. R&sup2; of the predicted amplitude against the pulse amplitudes: 0.487, indicative of the influence of the continuous cortisol feature.</p>
+
+<h3>A floor on the continuous noise variance</h3>
+
+<p class="code-file">filter_one_mpp_one_cont.m</p>
+<pre><code>        if ((vs(m) + lambda * (get_maximum_variance(s, s0(m), s1(m), W, x_smth, K) - vs(m))) &gt; 0.75 * var(s))
+            s0(m + 1) = s0(m) + lambda * (S(1, 1) - s0(m));
+            s1(m + 1) = s1(m) + lambda * (S(2, 1) - s1(m));
+            vs(m + 1) = vs(m) + lambda * (get_maximum_variance(s, s0(m), s1(m), W, x_smth, K) - vs(m));
+        else
+            s0(m + 1) = s0(m);
+            s1(m + 1) = s1(m);
+            vs(m + 1) = vs(m);
+        end</code></pre>
+
+<p>During each of the M-step, the filter proposes an update to the model, where v<sub>s</sub> moves a fraction &lambda; of the way toward its maximum-likelihood value and similarly the linear coefficients s<sub>0</sub>, s<sub>1</sub> are updated.</p>
+
+<p>The update is accepted only if the proposed v<sub>s</sub> stays above 0.75 &times; var(s); otherwise s<sub>0</sub>, s<sub>1</sub> and v<sub>s</sub> are frozen at their previous values. Since v<sub>s</sub> is the cortisol noise variance, and the filter weights each observation by the inverse of its noise variance, this is a floor on how much the state may trust cortisol.</p>
+
+<p>In other words, it is a regularizer against overfitting the continuous signal, which we observed is detrimental in previous subjects.</p>
+
+<h3>Raising the floor</h3>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Original</th><th>New</th><th>Justification</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>floor 0.75 &times; var(s)</td><td>floor 20 &times; var(s)</td><td>the state may not treat cortisol as less noisy than 20 &times; its variance to prevent overfitting, so it must also explain the pulses.</td></tr>
+    <tr><td>v<sub>s</sub>(1) = 1 &times; var(s)</td><td>60 &times; var(s)</td><td>With a floor of 20 &times; var(s), a start at 1 &times; var(s) is already below it: the first proposal is rejected and the model never updates. Starting above the floor lets it update.</td></tr>
+    <tr><td>&lambda; = 1</td><td>0.05</td><td>Small damped steps let v<sub>s</sub> come down gradually and stop just above the floor, instead of jumping past it on the first step.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p class="code-file">filter_one_mpp_one_cont_P4D.m</p>
+<pre><code>    vs(1) = 60 * var(s);
+    ve(1) = 0.05;
+    lambda = 0.05;
+    ...
+        if ((vs(m) + lambda * (get_maximum_variance(s, s0(m), s1(m), W, x_smth, K) - vs(m))) &gt; 20 * var(s))</code></pre>
+
+<figure>
+  <img src="img/state-estimation/fig-overfitting-floor.png" alt="Subject 4, original versus raised noise-variance floor. Top: standardised states, original (v_s = 2.02 var(s)) in blue and raised floor (v_s = 20.89 var(s)) in orange, with pulse times along the bottom; the raised-floor state is smoother. Bottom: cortisol s_k in black with the original fit (R-squared 0.942) tracking each pulse and the raised-floor fit (R-squared 0.781) following only the slow trend.">
+  <figcaption>Subject 4: the original floor vs the raised noise-variance floor, as states (top) and cortisol fits (bottom).</figcaption>
+</figure>
+
+<h2>What happens when a sleep signal is added?</h2>
+
+<p>The 1 Binary + 2 Continuous filter is given two continuous features: the simulated feature from the 1 MPP state, and the awake/asleep step signal. Without the sleep signal, the state approximates the original 1 MPP state.</p>
+
+<figure>
+  <img src="img/state-estimation/fig-sleep-feature.png" alt="Subject 5. Top: the 1 MPP state (blue) and the 1 Binary plus 2 Continuous state (orange) agree while awake, but at sleep onset near 780 minutes the orange state drops sharply to about -2 and stays low until waking near 1320 minutes. Bottom: the same states standardised, with the sleep period shaded gray.">
+  <figcaption>Subject 5: 1 MPP vs 1 Binary + 2 Continuous (simulated + sleep) estimated states, with the sleep period shaded.</figcaption>
+</figure>
+
+<p>When in the awake state, the 1 binary + 2 continuous feature filter tracks the MPP Filter closely, starting with the morning pulse surge around 110 minutes. On sleep onset, the 1 binary + 2 continuous feature filter state drops sharply to about &minus;2 and stays low throughout sleep and then at waking time of 1320 min, it jumps back up, following the sleep step almost exactly.</p>
+
+<p>However, the MPP Filter gradually decreases during the night and rises progressively from 1100 to 1250 minutes approximately, which is missed by the 1 binary + 2 continuous filter.</p>
+
+<p>At sleep onset, HEI switches sharply to 0 and stays there.</p>
+
+<p><strong>How much sleep took over:</strong> R&sup2; against the MPP state is 0.692, compared with about 0.99 in 1 binary + 1 continuous when only the simulated feature was used. The state's correlation with sleep rose from 0.60 in MPP to 0.93, and the filter fits sleep (R&sup2; = 0.86) better than the simulated feature (0.66).</p>
+
+<p><strong>Why:</strong> sleep is a clean &plusmn;1 step with no noise, so its fitted noise variance (0.206) is lower than the simulated feature's (0.298). The filter weights each feature by the inverse of its noise variance, so sleep gets more say over the state.</p>
+
+<h3>Keeping the two features balanced</h3>
+
+<p class="code-file">filter_one_bin_two_cont.m</p>
+<pre><code>            rho(m + 1) = sum(CW) / sum(W(1:end - 1));
+
+            ve(m + 1) = (sum(W(2:end)) + (rho(m + 1) ^ 2) * sum(W(1:(end - 1))) - 2 * rho(m + 1) * sum(CW)) / K;
+
+            if (abs(get_maximum_variance(r, R(1, 1), R(2, 1), W, x_smth, K) - get_maximum_variance(s, S(1, 1), S(2, 1), W, x_smth, K)) &gt; 0.1)
+                r0(m + 1) = r0(m);
+                r1(m + 1) = r1(m);
+
+                s0(m + 1) = s0(m);
+                s1(m + 1) = s1(m);
+
+                vr(m + 1) = vr(m);
+                vs(m + 1) = vs(m);
+
+                mean_dev = mean(abs([ve(m + 1) rho(m + 1)] - [ve(m) rho(m)]));
+            else</code></pre>
+
+<p>The filter consists of the forgetting factor &rho; to account for the states natural decay. Under the proposed parameters, each Maximization-step of the filter computes the maximum-likelihood of the noise variance for each continuous feature. If the two differ by more than 0.1 (abs(v<sub>r</sub> &minus; v<sub>s</sub>) &gt; 0.1), the update of both observation models (r<sub>0</sub>, r<sub>1</sub>, v<sub>r</sub>, s<sub>0</sub>, s<sub>1</sub>, v<sub>s</sub>) is rejected and they keep their previous values; only v<sub>e</sub> and &rho; continue updating, and convergence is judged on those two alone. The aim is to keep the features balanced, prevent overfitting, so the state cannot fit one feature much more tightly than the other. It also acts as early stopping.</p>
+
+<h3>Making sleep the noisier feature</h3>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Original</th><th>New</th><th>Justification</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>reject if abs(v<sub>r</sub> &minus; v<sub>s</sub>) &gt; 0.1</td><td>reject unless v<sub>s</sub> &minus; v<sub>r</sub> &ge; 0.1</td><td>an update is accepted only if sleep stays at least 0.1 noisier than the simulated feature, so sleep can never carry more weight, prevent overfitting. A binary step cannot follow a gradually changing energy state, so its noise variance should be the larger one.</td></tr>
+    <tr><td>v<sub>s</sub>(1) = 0.05</td><td>0.5</td><td>The starting point must satisfy the new rule. With 0.05 the very first proposal (v<sub>s</sub> = 0.219 &lt; v<sub>r</sub> = 0.245) is rejected and the models stay at v<sub>r</sub> = v<sub>s</sub> = 0.05, which gives R&sup2; of only 0.79 against the 1 MPP state.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p class="code-file">filter_one_bin_two_cont_P5E.m</p>
+<pre><code>    vs(1) = 0.5;
+    ...
+            if ((get_maximum_variance(s, S(1, 1), S(2, 1), W, x_smth, K) - get_maximum_variance(r, R(1, 1), R(2, 1), W, x_smth, K)) &lt; 0.1)</code></pre>
+
+<figure>
+  <img src="img/state-estimation/fig-sleep-balance.png" alt="Subject 5. Top: the 1 MPP state (blue), the modified 1 Binary plus 2 Continuous state (orange), which dips during sleep but much less than the original (gray dotted), which drops to about -2. Bottom: standardised states with the sleep period shaded; the modified filter's state lies almost on top of the 1 MPP state throughout.">
+  <figcaption>Subject 5: 1 MPP vs the original and modified 1 Binary + 2 Continuous filters.</figcaption>
+</figure>
+
+<h2>Which filter produced a given state?</h2>
+
+<p>Given an estimated energy state and High Energy Index for five more subjects, each produced by one of the five filters with some combination of the features, the filter and features can be identified by reproducing the state. The similarity of the reproduced state and HEI to the provided ones is reported out of 100.</p>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Subject</th><th>Filter</th><th>Features</th><th class="num">State / HEI similarity</th><th>Best alternative (state / HEI)</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>6</td><td>1 MPP + 1 Cont, raised-floor version</td><td>mpp, cont_sleep</td><td class="num">99.96 / 99.97</td><td>MPP + sleep, original filter: 95.7 / 65.3</td></tr>
+    <tr><td>7</td><td>1 MPP + 1 Cont</td><td>mpp, cortisol</td><td class="num">100 / 100</td><td>Binary + cortisol: 98.3 / 84.2</td></tr>
+    <tr><td>8</td><td>1 Binary</td><td>mpp &gt; 0</td><td class="num">100 / 100</td><td>1 MPP: 93.4 / 82.4</td></tr>
+    <tr><td>9</td><td>1 Binary + 2 Cont</td><td>mpp &gt; 0, cont_envelope_upper, cont_meal</td><td class="num">100 / 100</td><td>Binary + cortisol + meal: 88.1 / 76.3</td></tr>
+    <tr><td>10</td><td>1 MPP</td><td>mpp</td><td class="num">100 / 100</td><td>MPP + cortisol: 91.4 / 0</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p><strong>Subject 6 &ndash; MPP + sleep, with overfitting control.</strong> Only the continuous feature sleep correlates with the hidden state of subject 6, with a correlation value of 0.93, while the other continuous features have values 0.45&ndash;0.64. The provided state follows the sleep pattern but changes gradually rather than in a step. The original MPP + Cont filter fits sleep too closely: v<sub>s</sub> settles near its floor of 0.75&middot;var(s), the state correlates 0.988 with sleep, and the HEI differs from the provided one by up to 0.45. Raising the floor to 20&middot;var(s) makes the filter treat sleep as a noisy measurement. This only works if v<sub>s</sub> starts above the floor at 60&middot;var(s) and is updated gradually (&lambda; = 0.05); with the floor change alone, every update is rejected and the parameters stay at their starting guesses. With all three changes, the state follows sleep loosely (correlation 0.923, against 0.930 for the provided state). It matches the provided state's shape (correlation 0.9996; z-scored R&sup2; 0.9993), and the HEIs differ by at most 0.016. The raw R&sup2; is only 0.29 because the model cannot identify the state's scale and offset, and the reproduced state is about six times smaller.</p>
+
+<figure>
+  <img src="img/state-estimation/fig-subject6-reproduced.png" alt="Subject 6. Top: the provided state (solid blue) ranges from about 9 down to -13 during the night, while the reproduced state (dashed orange, similarity 99.96) has the same shape on a much smaller scale. Bottom: the provided and reproduced High Energy Index curves overlap almost exactly (similarity 99.97).">
+  <figcaption>Subject 6: provided vs reproduced state and HEI with the raised-floor 1 MPP + 1 Continuous filter (mpp, cont_sleep).</figcaption>
+</figure>
+
+<p><strong>Subject 7 &ndash; MPP + cortisol.</strong> The hidden state has correlation of 0.98 with the continuous feature, cortisol and follow almost exactly. With cortisol feature, the MPP + Cont filter matches exactly, while Binary + Cont scores 98.3 / 84.2, so pulse amplitudes were used as well as pulse timings.</p>
+
+<p><strong>Subject 8 &ndash; 1 Binary.</strong> The provided state has a range (&minus;0.90 to 0.77), and its HEI stays between 0.15 and 0.83, thus can be estimated using the pulses only. The continuous features didn't correlate strongly, all were below 0.45; thus either MPP or Binary Filter could be used, depending on the influence of pulse amplitude. The 1 MPP filter stops early and scores 93.4 / 82.4, where the Binary Filter matches exactly, thus no pulse amplitude was used.</p>
+
+<p><strong>Subject 9 &ndash; Binary + upper envelope + meal.</strong> The provided state correlates with both the upper envelope (0.87) and the meal signal (0.74). Using each of the continuous features individually achieves only about 87 or 74, and other pairs score at most 88. Using the 1 binary + 2 continuous filter, the pair matches exactly.</p>
+
+<figure>
+  <img src="img/state-estimation/fig-subject9-reproduced.png" alt="Subject 9. Top: the provided state (solid blue) and reproduced state (dashed orange, similarity 100.00) overlap exactly, with peaks near 180 and 540 minutes and a low plateau overnight. Bottom: the provided and reproduced High Energy Index curves overlap exactly (similarity 100.00).">
+  <figcaption>Subject 9: provided vs reproduced state and HEI with the 1 Binary + 2 Continuous filter (mpp &gt; 0, cont_envelope_upper, cont_meal).</figcaption>
+</figure>
+
+<p><strong>Subject 10 &ndash; 1 MPP.</strong> Adding a continuous feature, such as cortisol or norepinephrine, drops the state score to about 90 and the high energy index score to 0. Thus, no continuous feature was used, and a plain MPP filter was used, and it matches exactly.</p>
+
+<h2>References</h2>
+
+<ol>
+  <li>Wickramasuriya, D.S. and Faghih, R.T., 2020. A marked point process filtering approach for tracking sympathetic arousal from skin conductance. <em>IEEE Access</em>, 8, pp.68499&ndash;68513.</li>
+  <li>Wickramasuriya, D.S., Khazaei, S., Kiani, R. and Faghih, R.T., 2023. A Bayesian filtering approach for tracking sympathetic arousal and cortisol-related energy from marked point process and continuous-valued observations. <em>IEEE Access</em>, 11, pp.137204&ndash;137247.</li>
+  <li>Wickramasuriya, D.S. and Faghih, R.T., 2024. <em>Bayesian Filter Design for Computational Medicine: A State Space Estimation Framework</em>. Springer. <a href="https://link.springer.com/book/10.1007/978-3-031-47104-9">link.springer.com/book/10.1007/978-3-031-47104-9</a></li>
+</ol>
