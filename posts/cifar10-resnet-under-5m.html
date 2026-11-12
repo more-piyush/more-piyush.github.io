@@ -1,0 +1,498 @@
+<p>Classifying 32&times;32 CIFAR-10 images [1] with a residual network [2] of at most 5 million trainable parameters, trained from scratch on the 50,000 training images and scored on a hidden test set of 2,000 images. Work done with Shreyas Sankpal; the code is at <a href="https://github.com/sankpal-shreyas/ResNets-CIFAR-10-5M">github.com/sankpal-shreyas/ResNets-CIFAR-10-5M</a>.</p>
+
+<p>Our final model is a pre-activation Wide ResNet [3, 4] with 28 layers and stage widths 64, 128 and 224 (4,839,578 parameters). It is trained for 3,200 epochs to match the averaged predictions of two 36.5M-parameter teachers that we also trained from scratch on the same images [5]. With test-time augmentation it reaches 98.22% on the official CIFAR-10 test set and 88.0% on Kaggle's private leaderboard (90.7% public), 15th of 81 teams (top 20%). Main findings:</p>
+
+<ul>
+  <li><strong>Architecture mattered least.</strong> A plain wide ResNet was the best use of the budget. Shake-Shake, PyramidNet with ShakeDrop, a ResNet-18-style network and stride changes were never better, and most were slower. At a fixed 4.8M budget, every depth from 16 to 34 layers tied (Table 3).</li>
+  <li><strong>Training length was the first factor.</strong> Going from 200 to 1,600 epochs added about one point on the CIFAR-10 test set, more than any architecture or regularization change.</li>
+  <li><strong>Teachers were the second factor.</strong> The parameter cap applies only to the submitted model, so we used the extra compute for larger teachers. With them, longer schedules continued to improve accuracy: the final method beats our label-only model on the same 50,000 images by 0.4 points on the CIFAR-10 test set (p &lt; 0.001) and by about one point on the hidden test set.</li>
+  <li><strong>The student saturates.</strong> Stronger teachers (98.0% to 98.4%) moved the student only from 97.9% to 98.2%.</li>
+  <li><strong>Measurement shaped every decision.</strong> Most changes moved accuracy by about as much as changing the random seed (0.15 points), and a 1,000-image leaderboard half has a standard error of about one point. We compared models with paired tests on the 10,000-image CIFAR-10 test set.</li>
+</ul>
+
+<h2>How were models compared?</h2>
+
+<p>The competition's training set is the standard CIFAR-10 training set (we checked that images and labels match exactly), and no other data was used. Table 1 lists the three held-out sets we evaluated on. Two models scored on the same images are compared with an exact McNemar test on the images that exactly one of them classifies correctly [6], which is far more sensitive than comparing two accuracies. As a reference, two random seeds of the same method disagree on 133 of the 10,000 CIFAR-10 test images and differ by 0.15 points (p = 0.23). Hidden test images were only used to write predictions: no test-time adaptation and no pseudo-labels. We ran about 50 training runs (about 200 GPU-hours on a laptop RTX 5080 and NYU HPC A100s), each changing one thing relative to a reference run.</p>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Set</th><th class="num">Images</th><th class="num">Std. error</th><th>Used for</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>Validation split of the training set</td><td class="num">5,000</td><td class="num">0.20 pt</td><td>Exploration; models trained on the other 45,000 images</td></tr>
+    <tr><td>Official CIFAR-10 test set</td><td class="num">10,000</td><td class="num">0.14 pt</td><td>Model comparison and final selection; never trained on</td></tr>
+    <tr><td>Kaggle public / private half</td><td class="num">1,000 each</td><td class="num">1.0 pt</td><td>Sanity check / final score</td></tr>
+  </tbody>
+</table>
+</div>
+<p class="table-note">Table 1. Held-out sets. Standard error of one accuracy at the level our models reach on each set.</p>
+
+<p class="code-file">resnet5m/data.py</p>
+<pre><code>def stratified_split(labels, val_size, seed=0):
+    """Indices (train, val) with val_size // n_classes validation images per class."""
+    if val_size &lt;= 0:
+        return np.arange(len(labels)), np.array([], dtype=np.int64)
+    rng = np.random.RandomState(seed)
+    classes = np.unique(labels)
+    per_class = val_size // len(classes)
+    val = np.concatenate([rng.permutation(np.flatnonzero(labels == c))[:per_class] for c in classes])
+    val = np.sort(val)
+    train = np.setdiff1d(np.arange(len(labels)), val)
+    return train, val</code></pre>
+
+<h2>Which architecture makes the best use of 5M parameters?</h2>
+
+<p>ResNet-18 [2] has 11.2M parameters, so the budget forces a choice between fewer stages, narrower stages, or a deeper and thinner network. We screened candidates of each kind for 200 epochs with one shared method (Table 2) and kept the pre-activation WRN-28 in Figure 1. It has N = 3 residual layers with B = (4, 4, 4) blocks and C = (64, 128, 224) channels, F = 3&times;3 convolutions throughout, K = 1&times;1 projection skips in the first block of each layer (identity skips elsewhere), and an average pool of size P = 8 over the final 8&times;8 feature map.</p>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Network</th><th class="num">Params</th><th class="num">GMACs</th><th class="num">GPU-h</th><th class="num">Test acc. (%)</th><th>Notes</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>Pre-activation WRN-28, widths 64/128/224 (ours)</td><td class="num">4.84M</td><td class="num">0.78</td><td class="num">0.47</td><td class="num">97.13</td><td>Fast and simple; kept</td></tr>
+    <tr><td>ResNet-18-style, 2-2-2 basic blocks, widths 96/192/320 [7]</td><td class="num">4.90M</td><td class="num">0.86</td><td class="num">0.45</td><td class="num">96.86</td><td>Tied ours when both were trained for 800 epochs</td></tr>
+    <tr><td>Shake-Shake 26 2&times;40d [8, 9]</td><td class="num">4.56M</td><td class="num">0.66</td><td class="num">0.77</td><td class="num">96.08</td><td>Built for 1,800 epochs; at 1,200 still behind our 800-epoch WRN</td></tr>
+    <tr><td>PyramidNet-110, &alpha; = 84, with ShakeDrop [10, 11, 12]</td><td class="num">3.90M</td><td class="num">0.77</td><td class="num">2.00</td><td class="num">96.17</td><td>110 layers make it 4&times; slower per epoch</td></tr>
+    <tr><td>WRN-28 with ShakeDrop</td><td class="num">4.84M</td><td class="num">0.78</td><td class="num">0.48</td><td class="num">did not train</td><td>Needs an extra BN per branch; 95.28 at 800 epochs</td></tr>
+    <tr><td>WRN-28, stage strides (1, 2, 1)</td><td class="num">4.84M</td><td class="num">1.44</td><td class="num">0.61</td><td class="num">96.77</td><td>Larger late feature maps; worse (p = 0.02)</td></tr>
+    <tr><td>WRN-28, stage strides (1, 1, 2)</td><td class="num">4.84M</td><td class="num">2.30</td><td class="num">0.92</td><td class="num">97.18</td><td>2&times; the training time for no gain</td></tr>
+  </tbody>
+</table>
+</div>
+<p class="table-note">Table 2. Architectures screened for 200 epochs on 45,000 images with one shared method. Accuracy is on the CIFAR-10 test set with TTA; GPU-hours are for 200 epochs on a laptop RTX 5080.</p>
+
+<p><strong>Why a wide, moderately deep network.</strong> With four blocks per stage, widening is an efficient way to add capacity. The 224-channel stage holds 71% of the parameters but runs on 8&times;8 feature maps, so the network needs only 0.78 GMACs per image and 200 epochs take under 30 minutes on a laptop GPU. That speed let us run about 50 experiments, which mattered more than any single design choice. Pre-activation blocks keep the identity path free of nonlinearities [3], and projection shortcuts appear only where the shape changes.</p>
+
+<figure>
+  <img src="img/cifar10-resnet/fig1-network.png" alt="(a) The student network: a 3 by 32 by 32 input, a 3x3 convolution with 16 channels, then Stage 1 with 4 blocks at 64 channels on 32x32 feature maps (0.27M parameters), Stage 2 with 4 blocks at 128 channels, stride 2, on 16x16 maps (1.12M parameters), Stage 3 with 4 blocks at 224 channels, stride 2, on 8x8 maps (3.45M parameters), and a head of BN, ReLU, 8x8 average pool and a 224 to 10 fully connected layer (2,698 parameters) giving 10 class scores. (b) The pre-activation residual block, used 12 times: BN, ReLU, 3x3 conv, BN, ReLU, 3x3 conv on the residual branch F(x), added to the skip S(x), which is the identity or a 1x1 conv in the first block of each stage; y = S(x) + F(x) with no ReLU after the sum.">
+  <figcaption>Figure 1. (a) The submitted network. Slab height is proportional to feature-map size and width to channel count. (b) Each block computes y = S(x) + F(x) with BN and ReLU before each convolution [3]; unlike the original ResNet block, there is no ReLU after the sum.</figcaption>
+</figure>
+
+<p class="code-file">resnet5m/models/wrn.py</p>
+<pre><code>class PreActBlock(nn.Module):
+    def __init__(self, cin, cout, stride, dropout=0.0, se=False, reg="none", p_drop=0.0, branch_bn=None):
+        super().__init__()
+        self.bn1 = nn.BatchNorm2d(cin)
+        self.conv1 = nn.Conv2d(cin, cout, 3, stride, 1, bias=False)
+        self.bn2 = nn.BatchNorm2d(cout)
+        self.conv2 = nn.Conv2d(cout, cout, 3, 1, 1, bias=False)
+        ...
+        self.shortcut = None
+        if stride != 1 or cin != cout:
+            self.shortcut = nn.Conv2d(cin, cout, 1, stride, bias=False)
+
+    def forward(self, x):
+        o = F.relu(self.bn1(x))
+        s = x if self.shortcut is None else self.shortcut(o)
+        o = self.conv1(o)
+        o = self.conv2(self.dropout(F.relu(self.bn2(o))))
+        return s + self.reg(self.bn3(self.se(o)))</code></pre>
+
+<p class="code-file">resnet5m/models/wrn.py</p>
+<pre><code>class WideResNet(nn.Module):
+    """depth = 6n + 4 (n blocks per stage); widths = output channels of the three stages;
+    strides = stride of each stage's first block. Strides change the compute (feature-map sizes),
+    not the parameter count: (1, 2, 1) keeps the last stage at 16x16 for ~1.8x the FLOPs."""
+
+    def __init__(self, depth=28, widths=(64, 128, 224), strides=(1, 2, 2), stem=16, num_classes=10,
+                 dropout=0.0, se=False, reg="none", p_drop=0.0, branch_bn=None):
+        super().__init__()
+        assert (depth - 4) % 6 == 0, "WRN depth must be 6n+4"
+        assert len(strides) == len(widths), "one stride per stage"
+        n = (depth - 4) // 6
+        rates = linear_drop_rates(n * len(widths), p_drop)
+        self.stem = nn.Conv2d(3, stem, 3, 1, 1, bias=False)
+        blocks, cin, k = [], stem, 0
+        for i, w in enumerate(widths):
+            for j in range(n):
+                stride = strides[i] if j == 0 else 1
+                blocks.append(PreActBlock(cin, w, stride, dropout, se, reg, rates[k], branch_bn))
+                cin, k = w, k + 1
+        self.blocks = nn.Sequential(*blocks)
+        self.bn = nn.BatchNorm2d(cin)
+        self.fc = nn.Linear(cin, num_classes)
+        self._init()
+
+    ...
+
+    def forward(self, x):
+        x = self.blocks(self.stem(x))
+        x = F.relu(self.bn(x))
+        return self.fc(F.adaptive_avg_pool2d(x, 1).flatten(1))</code></pre>
+
+<p><strong>What the alternatives cost.</strong> Shake-Shake and ShakeDrop perturb residual branches at random and are designed for 1,800-epoch schedules [8, 11]; within our budget they were slower and about one point worse. PyramidNet spreads its width over 110 layers, which saves parameters but is slow on a GPU. Stride changes keep larger feature maps in later stages, multiplying compute by 1.8 to 2.9 without adding parameters, and never helped reliably. The ResNet-18-style network matched ours once both were trained for 800 epochs: at this budget, how a reasonable architecture is trained matters more than its details. Squeeze-excitation [13] and stochastic depth [14] also gave no significant gain (Figure 3).</p>
+
+<p class="code-file">resnet5m/models/wrn.py</p>
+<pre><code>        # ShakeDrop only converges when the branch ends with BN (Yamada et al. add it to WRN);
+        # without it our WRN-28 + ShakeDrop run stalled at 77% validation accuracy.
+        if branch_bn is None:
+            branch_bn = reg == "shakedrop"
+        self.bn3 = nn.BatchNorm2d(cout) if branch_bn else nn.Identity()</code></pre>
+
+<h3>Depth versus width</h3>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Network</th><th class="num">Params</th><th class="num">GMACs</th><th class="num">A100-h</th><th class="num">Val. acc. (%)</th><th>Notes</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>WRN-10, widths 144/288/488</td><td class="num">4.93M</td><td class="num">0.74</td><td class="num">0.22</td><td class="num">96.05</td><td>Receptive field 25 px; worse (p &lt; 0.001)</td></tr>
+    <tr><td>WRN-16, widths 96/192/328</td><td class="num">4.99M</td><td class="num">0.80</td><td class="num">0.26</td><td class="num">97.53</td><td>Tie; 1.38&times; faster than ours</td></tr>
+    <tr><td>WRN-22, widths 72/144/264</td><td class="num">4.81M</td><td class="num">0.74</td><td class="num">0.32</td><td class="num">97.64</td><td>Tie</td></tr>
+    <tr><td>WRN-28, widths 64/128/224 (ours)</td><td class="num">4.84M</td><td class="num">0.78</td><td class="num">0.35</td><td class="num">97.60</td><td>Reference</td></tr>
+    <tr><td>WRN-34, widths 56/112/200</td><td class="num">4.82M</td><td class="num">0.77</td><td class="num">0.39</td><td class="num">97.45</td><td>Tie</td></tr>
+    <tr><td>WRN-40, widths 48/96/184</td><td class="num">4.73M</td><td class="num">0.71</td><td class="num">0.45</td><td class="num">97.28</td><td>Tie; thin stages</td></tr>
+  </tbody>
+</table>
+</div>
+<p class="table-note">Table 3. Depth versus width at a fixed budget of about 4.8M parameters, 200 epochs on 45,000 images. Accuracy is on the validation split with TTA, mean of two seeds; A100-h is the measured training time.</p>
+
+<p>Table 3 asks how the same budget is best spent: six WRNs from 10 to 40 layers, each widened to about 4.8M parameters and trained with two seeds for 200 epochs. Depths 16 to 34 tie within 0.2 points. Only WRN-10 is clearly worse (p &lt; 0.001): its receptive field of 25 pixels is smaller than the image. Two smaller families agree that the parameter count matters more than its arrangement: at depth 28, 1.2M and 2.7M parameters reach 96.30% and 97.22%, and with our widths, 10, 16 and 22 layers reach 94.64%, 97.34% and 97.44%. Shallower networks train faster (WRN-16 by 1.38&times; per epoch), but we kept WRN-28 because our teachers and long runs already used it.</p>
+
+<h2>How was the network trained?</h2>
+
+<p>Table 4 gives the final method; earlier runs differ from it in the ways named in Figure 3. Label-only models used label smoothing of 0.1 [15]. Teachers and distilled students used none, because label smoothing erases the information about wrong classes that distillation transfers [16]. Sharpness-aware minimization [17, 18] costs a second forward and backward pass per step and gave no gain, whether applied throughout training or only in the last quarter [19], so we dropped it.</p>
+
+<div class="table-wrap">
+<table>
+  <tbody>
+    <tr><th>Optimizer</th><td>SGD with Nesterov momentum 0.9, batch size 128</td></tr>
+    <tr><th>Learning rate</th><td>0.1 after a 5-epoch linear warmup, cosine decay to 0 [20]</td></tr>
+    <tr><th>Weight decay</th><td>5 &times; 10<sup>&minus;4</sup>, not applied to BN parameters and biases</td></tr>
+    <tr><th>Per-image augmentation</th><td>Random crop with 4-pixel reflect padding, horizontal flip, TrivialAugment [21], Cutout 16&times;16 [22]</td></tr>
+    <tr><th>Per-batch augmentation</th><td>MixUp (&alpha; = 0.2) or CutMix (&alpha; = 1), one of the two on every batch [23, 24]</td></tr>
+    <tr><th>Distillation</th><td>Two WRN-28-10 teachers, temperature T = 4, loss weights 0.9 (distillation) and 0.1 (cross-entropy)</td></tr>
+    <tr><th>Weight averaging</th><td>Exponential moving average of the weights, decay 0.9995; the average is evaluated and submitted</td></tr>
+    <tr><th>Length and cost</th><td>3,200 epochs on 50,000 images in bf16: 9.4 A100-hours (about 15 with the teachers)</td></tr>
+    <tr><th>Test-time augmentation</th><td>Mean softmax over 6 views: the image, its mirror, and 1-pixel diagonal shifts of both [25]</td></tr>
+  </tbody>
+</table>
+</div>
+<p class="table-note">Table 4. Final training method.</p>
+
+<p>The resolved configuration of the six-teacher student k25f, which is otherwise identical to the final two-teacher student, shows the same settings:</p>
+
+<p class="code-file">runs/k25f_kd_ens4t4t5_T4_3200ep_full/config.yaml</p>
+<pre><code>data:
+  val_size: 0
+  policy: ta
+  pad: 4
+  cutout: 16
+  mixup_alpha: 0.2
+  cutmix_alpha: 1.0
+  mix_prob: 1.0
+  mix_switch_prob: 0.5
+model:
+  name: wrn
+  depth: 28
+  widths:
+  - 64
+  - 128
+  - 224
+train:
+  epochs: 3200
+  batch_size: 128
+  lr: 0.1
+  momentum: 0.9
+  nesterov: true
+  weight_decay: 0.0005
+  no_bn_bias_decay: true
+  warmup_epochs: 5
+  final_lr_ratio: 0.0
+  label_smoothing: 0.0
+  ema_decay: 0.9995
+  sam_rho: 0.0
+kd:
+  temperature: 4.0
+  alpha: 0.1</code></pre>
+
+<p class="code-file">train.py</p>
+<pre><code>def param_groups(model, weight_decay, no_bn_bias_decay):
+    """Weight decay on conv/linear weights only (BN affine params and biases are 1-D)."""
+    decay, no_decay = [], []
+    for p in model.parameters():
+        if p.requires_grad:
+            (no_decay if no_bn_bias_decay and p.ndim &lt;= 1 else decay).append(p)
+    return [{"params": decay, "weight_decay": weight_decay}, {"params": no_decay, "weight_decay": 0.0}]
+
+
+def lr_factor(step, total, warmup, final_ratio):
+    """Linear warm-up, then cosine decay from 1 to final_ratio (per optimisation step)."""
+    if step &lt; warmup:
+        return (step + 1) / warmup
+    t = (step - warmup) / max(1, total - warmup)
+    return final_ratio + (1 - final_ratio) * 0.5 * (1 + math.cos(math.pi * t))</code></pre>
+
+<p class="code-file">resnet5m/data.py</p>
+<pre><code>    ops = []
+    if pad &gt; 0:
+        ops.append(v2.RandomCrop(32, padding=pad, padding_mode=pad_mode))
+    ops.append(v2.RandomHorizontalFlip())
+    if policy == "ta":
+        ops.append(v2.TrivialAugmentWide())
+    elif policy == "aa":
+        ops.append(v2.AutoAugment(v2.AutoAugmentPolicy.CIFAR10))</code></pre>
+
+<p class="code-file">resnet5m/mix.py</p>
+<pre><code>def mix_batch(x, targets, mixup_alpha=0.0, cutmix_alpha=0.0, prob=1.0, switch_prob=0.5):
+    """Apply MixUp or CutMix (one per batch, chosen with `switch_prob` for CutMix when both are
+    enabled) with probability `prob`. `targets` are dense [N, C] probabilities. Returns the mixed
+    batch and mixed targets; the same mixed batch is what a teacher sees during distillation."""
+    use_mix, use_cut = mixup_alpha &gt; 0, cutmix_alpha &gt; 0
+    if not (use_mix or use_cut) or np.random.rand() &gt;= prob:
+        return x, targets
+    cut = use_cut and (not use_mix or np.random.rand() &lt; switch_prob)
+    perm = torch.randperm(x.size(0), device=x.device)
+    if cut:
+        lam = np.random.beta(cutmix_alpha, cutmix_alpha)
+        h, w = x.shape[2:]
+        rh, rw = int(h * np.sqrt(1 - lam)), int(w * np.sqrt(1 - lam))
+        cy, cx = np.random.randint(h), np.random.randint(w)
+        y0, y1 = np.clip(cy - rh // 2, 0, h), np.clip(cy + rh // 2, 0, h)
+        x0, x1 = np.clip(cx - rw // 2, 0, w), np.clip(cx + rw // 2, 0, w)
+        x = x.clone()
+        x[:, :, y0:y1, x0:x1] = x[perm, :, y0:y1, x0:x1]
+        lam = 1 - (y1 - y0) * (x1 - x0) / (h * w)  # exact area ratio after clipping
+    else:
+        lam = np.random.beta(mixup_alpha, mixup_alpha)
+        x = lam * x + (1 - lam) * x[perm]
+    return x, lam * targets + (1 - lam) * targets[perm]</code></pre>
+
+<p class="code-file">resnet5m/ema.py</p>
+<pre><code>    @torch.no_grad()
+    def update(self, step):
+        # warm-up: short memory early in training so the average is not dominated by init
+        d = min(self.decay, (1 + step) / (10 + step))
+        torch._foreach_lerp_(self._float[0], self._float[1], 1.0 - d)
+        if step % 100 == 0:  # integer buffers (BN batch counters) do not affect inference
+            for dst, src in self._other:
+                dst.copy_(src)</code></pre>
+
+<h2>How do larger teachers help a small student?</h2>
+
+<p>The 5M limit applies to the submitted model, not to what runs during training, as long as every network is trained from scratch on the allowed data. We therefore distilled larger teachers into the student (Figure 2) with the loss</p>
+
+<blockquote>L = 0.9 &middot; T<sup>2</sup> &middot; KL(p<sub>t</sub> &Vert; p<sub>s</sub>) + 0.1 &middot; CE(y&#771;, q<sub>s</sub>), &nbsp;&nbsp;&nbsp; T = 4,</blockquote>
+
+<p>where p<sub>t</sub> is the teachers' average softmax output at temperature T, p<sub>s</sub> the student's, q<sub>s</sub> the student's ordinary softmax, and y&#771; the mixed label of the MixUp or CutMix image. Two choices made distillation work, both following Beyer et al. [26].</p>
+
+<p><strong>Consistent targets:</strong> the teachers label exactly the augmented, mixed batch that the student sees, so every MixUp or CutMix image gets its own soft target instead of an interpolated one-hot label (Figure 2b). <strong>Patience:</strong> because the targets change with every augmentation, the student keeps learning from them much longer than from fixed labels, so distillation needs long schedules.</p>
+
+<figure>
+  <img src="img/cifar10-resnet/fig2-distillation.png" alt="(a) One training step: a batch of 128 training images is augmented per image (crop and flip, TrivialAugment, Cutout 16x16), then mixed with MixUp (alpha 0.2) or CutMix (alpha 1); the same mixed images go to two frozen WRN-28-10 teachers of 36.5M parameters each, giving soft targets, and to the 4.84M WRN-28 student, giving predictions; the loss is 0.9 times KD plus 0.1 times CE, where KD is T squared times KL(teachers || student) at temperature 4 and CE uses the mixed label; SGD updates only the student and its moving average is submitted. (b) A CutMix image made from a horse and a ship: the CutMix label is horse 61% and ship 39%; the teachers' average prediction at T = 1 is horse 57%, deer 27%, ship 9% and 7% for the other classes; at T = 4 it is horse 24%, deer 16%, ship 15%, truck 12%, airplane 10% and 24% for five other classes.">
+  <figcaption>Figure 2. (a) One distillation step. The teachers and the student see the same augmented, mixed batch. (b) A real example from our training set. The CutMix label assigns 61% to horse and 39% to ship by pixel area. The two WRN-28-10 teachers instead give 57% to horse, 27% to deer, a similar-looking class, and only 9% to ship. At T = 4 their output is flatter, which exposes how similar each wrong class looks; this is the target the student matches.</figcaption>
+</figure>
+
+<p class="code-file">resnet5m/mix.py</p>
+<pre><code>def kd_loss(student_logits, teacher_probs_t, temperature):
+    """KL(teacher || student) at temperature T, scaled by T^2 (Hinton et al. 2015).
+    `teacher_probs_t` are the teacher (ensemble) probabilities already computed at temperature T."""
+    log_p_s = F.log_softmax(student_logits.float() / temperature, dim=1)
+    kl = (teacher_probs_t * (torch.log(teacher_probs_t.clamp_min(1e-8)) - log_p_s)).sum(1).mean()
+    return kl * temperature ** 2</code></pre>
+
+<p class="code-file">train.py</p>
+<pre><code>    def compute_loss(x, targets, t_probs):
+        with torch.autocast("cuda", dtype=amp_dtype, enabled=amp_dtype is not None):
+            out = fwd(x)
+        loss = soft_cross_entropy(out, targets)
+        if t_probs is not None:
+            loss = kc["alpha"] * loss + (1 - kc["alpha"]) * kd_loss(out, t_probs, kc["temperature"])
+        return out, loss</code></pre>
+
+<p class="code-file">train.py</p>
+<pre><code>                x = cutout(normalize(x), dc["cutout"])
+                targets = one_hot(y.to(device, non_blocking=True), 10, tc["label_smoothing"])
+                x, targets = mix_batch(x, targets, dc["mixup_alpha"], dc["cutmix_alpha"],
+                                       dc["mix_prob"], dc["mix_switch_prob"])
+                # teachers see exactly the student's (augmented, mixed) batch
+                t_probs = teacher(x) if teacher else None
+
+                out, loss = compute_loss(x, targets, t_probs)</code></pre>
+
+<p><strong>Teachers.</strong> All teachers were trained from scratch on our training images: (i) four of our 4.84M WRN-28s (three label-only, one distilled), used as an ensemble, and (ii) WRN-28-10s with 36.5M parameters, trained for 800 epochs with the student method but no label smoothing. The final student (k26f) uses the two WRN-28-10s; the otherwise identical k25f uses all six networks. Weaker setups did not help: a WRN-28-10 trained for only 200 epochs, a single teacher of the student's own size, and an ensemble of distilled students (they share their own teachers' errors).</p>
+
+<p class="code-file">configs/teacher_wrn28_10.yaml</p>
+<pre><code># Teacher for knowledge distillation (not a submission model): WRN-28-10, 36.5M parameters, with
+# the students' 800-epoch recipe (TrivialAugment + Cutout, CutMix on half the batches) but no label
+# smoothing (it erases the "dark knowledge" distillation relies on; Mueller et al., NeurIPS 2019)
+# and no SAM (no gain for the students, twice the cost). Same 45k training split as the students.
+base: wrn28_ta.yaml
+model:
+  name: wrn
+  depth: 28
+  widths: [160, 320, 640]
+enforce_param_limit: false
+data:
+  cutmix_alpha: 1.0
+  mix_prob: 0.5
+train:
+  epochs: 800
+  label_smoothing: 0.0</code></pre>
+
+<p><strong>Cost.</strong> Teachers add only forward passes: one student epoch with two WRN-28-10 teachers took 10.6 s on an A100 (1.7&times; a label-only epoch), and the full method, including training the two teachers, took about 15 A100-hours.</p>
+
+<p class="code-file">resnet5m/distill.py</p>
+<pre><code>class TeacherEnsemble:
+    """Mean over teachers of softmax(logits / T) for a batch of normalised images."""
+
+    def __init__(self, teachers, temperature, amp_dtype, cuda_graph=True):
+        self.teachers, self.temperature, self.amp_dtype = teachers, temperature, amp_dtype
+        self.cuda_graph = cuda_graph
+        self.graph = self.static_x = self.static_out = None
+
+    @torch.no_grad()
+    def _forward(self, x):
+        with torch.autocast("cuda", dtype=self.amp_dtype, enabled=self.amp_dtype is not None,
+                            cache_enabled=False):
+            p = sum(F.softmax(t(x).float() / self.temperature, dim=1) for t in self.teachers)
+        return p / len(self.teachers)</code></pre>
+
+<h2>How well does the final model do?</h2>
+
+<p>Table 5 summarizes the submitted model. Errors concentrate in look-alike classes: cats and dogs cause 52 of the 178 CIFAR-10 test errors and are the only classes below 97.5% accuracy (cat 95.8%, dog 96.7%).</p>
+
+<div class="table-wrap">
+<table>
+  <tbody>
+    <tr><th>Architecture</th><td>Pre-activation WRN-28: 3 stages of 4 residual blocks, widths 64/128/224 (Figure 1)</td></tr>
+    <tr><th>Trainable parameters</th><td>4,839,578 (96.8% of the 5,000,000 limit)</td></tr>
+    <tr><th>Compute</th><td>0.78 GMACs per image; 6 views with TTA</td></tr>
+    <tr><th>Training</th><td>Distilled from two WRN-28-10 teachers for 3,200 epochs on all 50,000 training images</td></tr>
+    <tr><th>CIFAR-10 test set</th><td>98.05% with one view, 98.22% with TTA</td></tr>
+    <tr><th>Kaggle hidden test set</th><td>90.7% public, 88.0% private (final score, 15th of 81 teams)</td></tr>
+  </tbody>
+</table>
+</div>
+<p class="table-note">Table 5. The submitted model.</p>
+
+<p class="code-file">resnet5m/inference.py</p>
+<pre><code>def _views(x, tta):
+    views = [x]
+    if tta in ("flip", "flip_shift"):
+        views.append(x.flip(-1))
+    if tta == "flip_shift":
+        padded = F.pad(x, (1, 1, 1, 1), mode="reflect")
+        for v in (padded[:, :, 0:-2, 0:-2], padded[:, :, 2:, 2:]):
+            views += [v, v.flip(-1)]
+    elif tta not in ("none", "flip"):
+        raise ValueError(f"unknown tta '{tta}'")
+    return views</code></pre>
+
+<h2>What actually moved accuracy?</h2>
+
+<p>Figure 3 compares each change with a reference run that shares its random seed. Only training length, MixUp or CutMix on every batch, and distillation with longer schedules or stronger teachers were significant. SAM, AutoAugment [27], squeeze-excitation, stochastic depth and photometric augmentation moved accuracy about as much as changing the seed. The distillation temperature mattered with a single teacher: distilling from one WRN-28-10 for 300 epochs, T = 4 beat T = 1 on the CIFAR-10 test set (97.50% vs. 97.20%, p = 0.01), while with the four-teacher ensemble the two tied (97.79% vs. 97.72%, p = 0.58).</p>
+
+<figure>
+  <img src="img/cifar10-resnet/fig3-what-moved-accuracy.png" alt="Forest plot of the change in CIFAR-10 test accuracy, in percentage points with 95 percent intervals, for each change against a reference run. Not significant (gray): another random seed +0.15; SAM in the last 25% of training -0.17; SAM throughout -0.10; AutoAugment instead of TrivialAugment -0.13; CutMix on half the batches -0.21; squeeze-excitation +0.20; stochastic depth +0.23; photometric augmentation -0.15; four WRN-28 teachers vs labels only at 800 epochs +0.23. Significant (blue): MixUp or CutMix on every batch +0.26; 800 vs 200 epochs +0.64; 1,600 vs 800 epochs +0.35; 3,200 vs 800 epochs with the same four teachers +0.21; adding a WRN-28-10 teacher +0.23; final recipe vs labels only +0.40.">
+  <figcaption>Figure 3. Effect of each change on CIFAR-10 test accuracy (with TTA), measured against a reference run that shares its random seed. Bars are 95% intervals for the paired difference; colored rows are significant (exact McNemar test, p &lt; 0.05). The top row shows the effect of changing only the seed. The last two rows use models trained on all 50,000 images, the others models trained on 45,000.</figcaption>
+</figure>
+
+<h2>Does a longer schedule keep helping?</h2>
+
+<p>Patience needs strong teachers. Figure 4a follows students trained on all 50,000 images. With the four small teachers, accuracy peaked at 1,600 epochs (98.08%) and longer schedules did not help. Adding one WRN-28-10 teacher made 3,200 epochs worthwhile (98.14% vs. 97.91% with the small teachers alone, p = 0.02), and 6,400 epochs added nothing. Figure 4b shows the limit: a second WRN-28-10 raised the teacher ensemble from 98.12% to 98.41%, but the student only from 98.14% to 98.22% (p = 0.49). Trained this way, the 4.84M student saturates near 98.2% while its teachers keep improving. Augmentation multiplicity [30], two or four augmented copies of each image per batch (k27f, k28f), did not lift it either: 98.06% and 98.13% vs. 98.17% for k25f (p = 0.25 and 0.75).</p>
+
+<figure>
+  <img src="img/cifar10-resnet/fig4-students-teachers.png" alt="(a) CIFAR-10 test accuracy of students against training epochs on a log scale from 800 to 6,400. Labels only: 97.82 at 800. With four WRN-28 teachers: 97.86 at 800, 98.08 at 1,600, 97.91 at 3,200, 98.01 at 6,400. Adding one WRN-28-10: 97.99 at 1,600, 98.14 at 3,200 and 6,400. k25f with two WRN-28-10s added: 98.17 at 3,200. k26f with only two WRN-28-10s: 98.22 at 3,200. (b) Each teacher ensemble and its student after 3,200 epochs; the gap between the student and its ensemble widens as the teachers improve, with k26f's ensemble near 98.4 and the student at 98.22.">
+  <figcaption>Figure 4. (a) CIFAR-10 test accuracy (TTA) of students trained on all 50,000 images, by schedule length and teacher set. One score has a standard error of about 0.14 points. (b) Each teacher ensemble and its student after 3,200 epochs. The gap widens as the teachers improve. The diamond marks k26f, which uses only the two WRN-28-10 teachers.</figcaption>
+</figure>
+
+<p class="code-file">resnet5m/data.py</p>
+<pre><code>class RepeatedAugSampler(Sampler):
+    """Augmentation multiplicity (Fort et al. 2021): each batch holds `repeats` independently
+    augmented copies of batch_size/repeats images; the epoch length stays ~len(dataset)."""</code></pre>
+
+<h2>How does it hold up on new images?</h2>
+
+<p>Table 6 lists every Kaggle submission. The hidden set is much harder than CIFAR-10: all eleven submissions scored 87.0% to 88.3% on the private half and 89.3% to 91.3% on the public half. One 1,000-image score has a standard error of about one point, so most differences between our submissions are noise (Figure 5b); ranking by public score would have picked k27f (91.3% public, 87.9% private). Pooled over both halves, our best distilled students reach 89.4% to 89.8% against 88.3% for the label-only model f1. This is consistent with their CIFAR-10 gains (Figure 5a) and with accuracy under distribution shift rising with in-distribution accuracy [28].</p>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Submission</th><th>Teachers</th><th class="num">Epochs</th><th class="num">CIFAR-10 test (%)</th><th class="num">Public (%)</th><th class="num">Private (%)</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>f1</td><td>none (labels only)</td><td class="num">800</td><td class="num">97.50 / 97.82</td><td class="num">89.3</td><td class="num">87.3</td></tr>
+    <tr><td>k8f</td><td>4 &times; WRN-28</td><td class="num">800</td><td class="num">97.65 / 97.86</td><td class="num">90.9</td><td class="num">87.6</td></tr>
+    <tr><td>k14f</td><td>9 label-only 5M models</td><td class="num">800</td><td class="num">97.66 / 97.84</td><td class="num">89.8</td><td class="num">87.4</td></tr>
+    <tr><td>k11f</td><td>6 label-only 5M models</td><td class="num">1,600</td><td class="num">97.91 / 98.02</td><td class="num">90.4</td><td class="num">87.3</td></tr>
+    <tr><td>k10f</td><td>4 &times; WRN-28</td><td class="num">1,600</td><td class="num">97.89 / 98.08</td><td class="num">89.9</td><td class="num">87.0</td></tr>
+    <tr><td>k20f</td><td>4 &times; WRN-28 + 1 WRN-28-10</td><td class="num">3,200</td><td class="num">98.04 / 98.14</td><td class="num">90.7</td><td class="num">87.4</td></tr>
+    <tr><td>k22f</td><td>4 &times; WRN-28 + 1 WRN-28-10</td><td class="num">6,400</td><td class="num">98.13 / 98.14</td><td class="num">90.2</td><td class="num">87.4</td></tr>
+    <tr><td><strong>k25f</strong></td><td>4 &times; WRN-28 + 2 WRN-28-10</td><td class="num">3,200</td><td class="num">98.09 / 98.17</td><td class="num">90.9</td><td class="num">87.9</td></tr>
+    <tr><td><strong>k26f</strong></td><td>2 &times; WRN-28-10</td><td class="num">3,200</td><td class="num">98.05 / 98.22</td><td class="num">90.7</td><td class="num">88.0</td></tr>
+    <tr><td>k27f</td><td>as k25f, 2 augmented copies per image [30]</td><td class="num">3,200</td><td class="num">98.08 / 98.06</td><td class="num">91.3</td><td class="num">87.9</td></tr>
+    <tr><td>k28f</td><td>as k25f, 4 augmented copies per image [30]</td><td class="num">3,200</td><td class="num">98.01 / 98.13</td><td class="num">91.2</td><td class="num">88.3</td></tr>
+  </tbody>
+</table>
+</div>
+<p class="table-note">Table 6. All Kaggle submissions. CIFAR-10 test accuracy is given with one view / with TTA. Bold rows were selected for the final ranking.</p>
+
+<p>Giving validation images the hidden set's color and contrast statistics cost no accuracy, and photometric augmentation did not help (Figure 3). The shift is therefore not in color or contrast: the hidden images appear to be new photographs of the same classes, as in CIFAR-10.1 [29], so we kept optimizing clean accuracy. For the final ranking we selected k25f and k26f, the two best models on the CIFAR-10 test set (tied, p = 0.69). Kaggle keeps the better private score of the two: 88.0% (k26f).</p>
+
+<figure>
+  <img src="img/cifar10-resnet/fig5-hidden-vs-cifar.png" alt="(a) Accuracy on both hidden halves against CIFAR-10 test accuracy for the eleven submissions, with error bars of about plus or minus 0.7 points and a dashed least-squares line with slope 1.7 and r = 0.52; f1 (no teacher) is lowest near 88.3, and the distilled models with WRN-28-10 teachers sit between about 88.8 and 89.8. (b) Public versus private score for each submission: public scores range from 89.3 (f1) to 91.3 (k27f) and private scores from 87.0 (k10f) to 88.3 (k28f), with every line falling from public to private and the ranking changing between the halves.">
+  <figcaption>Figure 5. (a) Accuracy on both hidden halves (2,000 images) against CIFAR-10 test accuracy for all eleven Kaggle submissions; bars are &plusmn;1 standard error (about 0.7 points). Hidden-set accuracy rises with CIFAR-10 accuracy (r = 0.52), but most gaps between submissions are within noise. (b) Public and private score of each submission. The public half scores 2.0 to 3.4 points higher for every model, and the ranking shifts between halves: k27f, best on the public half, tied for third on the private half.</figcaption>
+</figure>
+
+<p class="code-file">resnet5m/data.py</p>
+<pre><code>def photometric_ops():
+    """Extra low-level variation (colour, contrast, sharpness, compression) on top of the
+    auto-augment policy, so the model depends less on CIFAR-10's particular image statistics."""
+    sharpness = [v2.RandomAdjustSharpness(f, p=1.0) for f in (0.0, 0.5, 2.0, 3.0)]  # 0 = blur
+    return [
+        v2.RandomApply([v2.ColorJitter(brightness=0.3, contrast=0.3, saturation=0.3)], p=0.5),
+        v2.RandomApply([v2.RandomChoice(sharpness)], p=0.3),
+        v2.RandomApply([v2.JPEG((50, 95))], p=0.2),
+    ]</code></pre>
+
+<h2>Lessons learned</h2>
+
+<ol>
+  <li><strong>Measure the noise first.</strong> Changing only the random seed moved CIFAR-10 test accuracy by 0.15 points, as much as most ideas we tried. Paired tests on 10,000 images also overturned conclusions from the 5,000-image validation split: distilling into a network with strides (1, 1, 2) gained 0.14 points on validation and lost 0.22 on the test set.</li>
+  <li><strong>Invest compute outside the parameter limit.</strong> The cap limits the deployed model, not training. Teachers, longer schedules and test-time augmentation cost compute but no parameters, and they produced most of our gains.</li>
+  <li><strong>Train longer before comparing architectures.</strong> At 200 epochs, architectures differed by up to one point; at 800 epochs a ResNet-18-style network tied ours. SAM, AutoAugment, squeeze-excitation and stochastic depth added nothing significant on top of a long schedule with strong augmentation.</li>
+  <li><strong>Distillation needs patience and strong teachers.</strong> At 800 epochs, four small teachers did not beat label-only training once TTA was applied (97.86% vs. 97.82%); the gains came with longer schedules and WRN-28-10 teachers. Distillation and TTA also overlap: averaging over flipped and shifted views recovers much of what soft targets add.</li>
+  <li><strong>Do not select on a 1,000-image leaderboard.</strong> Our best public score was not our best private score. We used the public score only to catch broken submissions.</li>
+  <li><strong>Diagnose a distribution shift before fighting it.</strong> One quick test showed that the hidden set does not differ in color or contrast, which kept us from spending runs on the wrong augmentations.</li>
+</ol>
+
+<p><strong>Limitations:</strong> Most comparisons use one run per configuration, so effects smaller than about 0.25 points remain unresolved. The CIFAR-10 test set chose between the final candidates, a mild selection bias, although they were statistically tied. The final method is expensive: about 15 A100-hours including the teachers, against 1.5 hours for the label-only model, for 0.4 points on CIFAR-10 and about one point on the hidden set. We did not try bottleneck blocks, architecture search, or optimizers other than SGD.</p>
+
+<h2>References</h2>
+
+<ol>
+  <li>A. Krizhevsky. Learning multiple layers of features from tiny images. Technical report, University of Toronto, 2009.</li>
+  <li>K. He, X. Zhang, S. Ren, J. Sun. Deep residual learning for image recognition. CVPR, 2016.</li>
+  <li>K. He, X. Zhang, S. Ren, J. Sun. Identity mappings in deep residual networks. ECCV, 2016.</li>
+  <li>S. Zagoruyko, N. Komodakis. Wide residual networks. BMVC, 2016.</li>
+  <li>G. Hinton, O. Vinyals, J. Dean. Distilling the knowledge in a neural network. arXiv:1503.02531, 2015.</li>
+  <li>Q. McNemar. Note on the sampling error of the difference between correlated proportions or percentages. Psychometrika 12(2):153&ndash;157, 1947.</li>
+  <li>K. Liu. pytorch-cifar. github.com/kuangliu/pytorch-cifar (CIFAR ResNet layout of our ResNet-18-style baseline).</li>
+  <li>X. Gastaldi. Shake-Shake regularization. arXiv:1705.07485, 2017.</li>
+  <li>hysts. pytorch_shake_shake. github.com/hysts/pytorch_shake_shake (reference for our Shake-Shake implementation).</li>
+  <li>D. Han, J. Kim, J. Kim. Deep pyramidal residual networks. CVPR, 2017.</li>
+  <li>Y. Yamada, M. Iwamura, T. Akiba, K. Kise. ShakeDrop regularization for deep residual learning. IEEE Access 7, 2019.</li>
+  <li>D. Han. PyramidNet-PyTorch. github.com/dyhan0920/PyramidNet-PyTorch (reference for our PyramidNet implementation).</li>
+  <li>J. Hu, L. Shen, G. Sun. Squeeze-and-excitation networks. CVPR, 2018.</li>
+  <li>G. Huang, Y. Sun, Z. Liu, D. Sedra, K. Weinberger. Deep networks with stochastic depth. ECCV, 2016.</li>
+  <li>C. Szegedy, V. Vanhoucke, S. Ioffe, J. Shlens, Z. Wojna. Rethinking the Inception architecture for computer vision. CVPR, 2016.</li>
+  <li>R. M&uuml;ller, S. Kornblith, G. Hinton. When does label smoothing help? NeurIPS, 2019.</li>
+  <li>P. Foret, A. Kleiner, H. Mobahi, B. Neyshabur. Sharpness-aware minimization for efficiently improving generalization. ICLR, 2021.</li>
+  <li>D. Samuel. sam. github.com/davda54/sam (adapted for our SAM runs).</li>
+  <li>Z. Zhou, M. Wang, Y. Mao, B. Li, J. Yan. Sharpness-aware minimization efficiently selects flatter minima late in training. ICLR, 2025.</li>
+  <li>I. Loshchilov, F. Hutter. SGDR: Stochastic gradient descent with warm restarts. ICLR, 2017.</li>
+  <li>S. G. M&uuml;ller, F. Hutter. TrivialAugment: Tuning-free yet state-of-the-art data augmentation. ICCV, 2021.</li>
+  <li>T. DeVries, G. W. Taylor. Improved regularization of convolutional neural networks with Cutout. arXiv:1708.04552, 2017.</li>
+  <li>H. Zhang, M. Cisse, Y. N. Dauphin, D. Lopez-Paz. mixup: Beyond empirical risk minimization. ICLR, 2018.</li>
+  <li>S. Yun, D. Han, S. J. Oh, S. Chun, J. Choe, Y. Yoo. CutMix: Regularization strategy to train strong classifiers with localizable features. ICCV, 2019.</li>
+  <li>K. Jordan. 94% on CIFAR-10 in 3.29 seconds on a single GPU. arXiv:2404.00498, 2024.</li>
+  <li>L. Beyer, X. Zhai, A. Royer, L. Markeeva, R. Anil, A. Kolesnikov. Knowledge distillation: A good teacher is patient and consistent. CVPR, 2022.</li>
+  <li>E. D. Cubuk, B. Zoph, D. Man&eacute;, V. Vasudevan, Q. V. Le. AutoAugment: Learning augmentation strategies from data. CVPR, 2019.</li>
+  <li>J. Miller, R. Taori, A. Raghunathan, S. Sagawa, P. W. Koh, V. Shankar, P. Liang, Y. Carmon, L. Schmidt. Accuracy on the line: On the strong correlation between out-of-distribution and in-distribution generalization. ICML, 2021.</li>
+  <li>B. Recht, R. Roelofs, L. Schmidt, V. Shankar. Do CIFAR-10 classifiers generalize to CIFAR-10? arXiv:1806.00451, 2018.</li>
+  <li>S. Fort, A. Brock, R. Pascanu, S. De, S. L. Smith. Drawing multiple augmentation samples per image during training efficiently decreases test error. arXiv:2105.13343, 2021.</li>
+</ol>

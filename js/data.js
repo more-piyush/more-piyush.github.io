@@ -45,6 +45,14 @@ const DATA = {
 
   blogPosts: [
     {
+      slug: "cifar10-resnet-under-5m",
+      title: "A 4.84M-Parameter ResNet for CIFAR-10",
+      date: "2026-11-12",
+      excerpt: "Fitting a CIFAR-10 classifier under 5 million parameters: a pre-activation Wide ResNet distilled from larger teachers for 3,200 epochs reaches 98.22% on the CIFAR-10 test set — and what architecture, training length, teachers and careful measurement each contributed.",
+      tags: ["Deep Learning", "Computer Vision", "PyTorch"],
+      category: "Technical"
+    },
+    {
       slug: "cortisol-energy-state-estimation",
       title: "Estimating a Hidden Energy State from Cortisol Pulses",
       date: "2026-11-12",
