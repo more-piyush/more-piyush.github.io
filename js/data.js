@@ -45,6 +45,30 @@ const DATA = {
 
   blogPosts: [
     {
+      slug: "gan-minimax-gradient-descent-ascent",
+      title: "Why Is Training GANs So Difficult? Gradient Descent/Ascent on Two Minimax Games",
+      date: "2026-12-04",
+      excerpt: "Simultaneous gradient descent/ascent on f = 4x² − 4y² and g = xy: one converges only for step sizes below 1/4, the other spirals away from its saddle point for every step size — and why that rotation makes training two networks in opposition harder than training one.",
+      tags: ["Deep Learning", "GANs", "Optimization"],
+      category: "Technical"
+    },
+    {
+      slug: "clip-flickr8k-vision-language",
+      title: "Training Small CLIP Models on Flickr8k: Does Scale Help?",
+      date: "2026-12-04",
+      excerpt: "Three CLIP models, from ResNet-18 + DistilBERT to ResNet-50 + RoBERTa-base, trained with the same contrastive recipe on Flickr8k — retrieval improves with scale, zero-shot classification does not, and fine-attribute prompts stay hard.",
+      tags: ["Deep Learning", "Vision-Language", "PyTorch"],
+      category: "Technical"
+    },
+    {
+      slug: "lora-sft-arithmetic-qwen",
+      title: "Does Fine-Tuning Teach an LLM Arithmetic, or How to Express It?",
+      date: "2026-12-04",
+      excerpt: "LoRA supervised fine-tuning of Qwen2.5-0.5B on (a + b) · c problems with 0.109% of its parameters: accuracy goes from 0% to 99–100%, but a 3-shot prompt on the frozen model already reaches 98% — SFT mostly teaches the output format.",
+      tags: ["LLMs", "LoRA", "Fine-Tuning"],
+      category: "Technical"
+    },
+    {
       slug: "cifar10-resnet-under-5m",
       title: "A 4.84M-Parameter ResNet for CIFAR-10",
       date: "2026-11-12",

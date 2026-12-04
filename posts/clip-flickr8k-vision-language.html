@@ -1,0 +1,314 @@
+<p>Contrastive vision-language pre-training (CLIP) trains an image encoder and a text encoder together so that an image and its caption land close to each other in a shared embedding space. Once trained, the same model can classify images zero-shot and retrieve images from free-form text. Here, three small CLIP models of increasing size are trained on Flickr8k with the same recipe and budget, to see whether increasing scale also increases performance.</p>
+
+<h2>How does a CLIP model connect images and text?</h2>
+
+<p>Image features come from global average pooling; text features come from the first token. Each model has two projection heads into a shared 256-d space, L2-normalised embeddings, a learnable temperature (initial value 0.07) and a symmetric contrastive (InfoNCE) loss.</p>
+
+<ul>
+  <li><code>ImageEncoder</code>: a <code>timm</code> ResNet with <code>num_classes=0</code>, so it returns the pooled feature vector (512-d for ResNet-18/34, 2048-d for ResNet-50).</li>
+  <li><code>TextEncoder</code>: a Hugging Face <code>AutoModel</code>. The hidden state of the first token summarises the caption (768-d).</li>
+  <li><code>ProjectionHead</code>: Linear &rarr; GELU &rarr; Linear &rarr; Dropout, with a residual connection and LayerNorm. It maps both modalities into the same 256-d space.</li>
+  <li><code>CLIPModel</code>: L2-normalises both embeddings. The logits are then cosine similarities times a learnable scale <code>exp(t)</code>, which is the same as dividing by a temperature.</li>
+</ul>
+
+<p class="code-file">q2_clip_flickr8k_colab.py</p>
+<pre><code>class ImageEncoder(nn.Module):
+    def __init__(self, name):
+        super().__init__()
+        self.model = timm.create_model(name, pretrained=True, num_classes=0, global_pool="avg")
+        self.out_dim = self.model.num_features
+
+    def forward(self, x):
+        return self.model(x)
+
+
+class TextEncoder(nn.Module):
+    ...
+    def forward(self, input_ids, attention_mask):
+        out = self.model(input_ids=input_ids, attention_mask=attention_mask)
+        return out.last_hidden_state[:, 0, :]          # first-token ([CLS] / &lt;s&gt;) representation
+
+
+class ProjectionHead(nn.Module):
+    def __init__(self, in_dim, proj_dim=256, dropout=0.1):
+        super().__init__()
+        self.projection = nn.Linear(in_dim, proj_dim)
+        self.gelu = nn.GELU()
+        self.fc = nn.Linear(proj_dim, proj_dim)
+        self.dropout = nn.Dropout(dropout)
+        self.layer_norm = nn.LayerNorm(proj_dim)
+
+    def forward(self, x):
+        projected = self.projection(x)
+        x = self.dropout(self.fc(self.gelu(projected)))
+        return self.layer_norm(x + projected)</code></pre>
+
+<p class="code-file">q2_clip_flickr8k_colab.py</p>
+<pre><code>class CLIPModel(nn.Module):
+    def __init__(self, image_name, text_name, proj_dim=256):
+        super().__init__()
+        self.image_encoder = ImageEncoder(image_name)
+        self.text_encoder = TextEncoder(text_name)
+        self.image_projection = ProjectionHead(self.image_encoder.out_dim, proj_dim)
+        self.text_projection = ProjectionHead(self.text_encoder.out_dim, proj_dim)
+        self.logit_scale = nn.Parameter(torch.tensor(math.log(1 / 0.07)))   # CLIP's initial temperature, 0.07
+
+    def encode_image(self, x):
+        return F.normalize(self.image_projection(self.image_encoder(x)), dim=-1)
+
+    def encode_text(self, ids, mask):
+        return F.normalize(self.text_projection(self.text_encoder(ids, mask)), dim=-1)
+
+    def forward(self, x, ids, mask):
+        img, txt = self.encode_image(x), self.encode_text(ids, mask)
+        scale = self.logit_scale.exp().clamp(max=100)
+        return scale * img @ txt.t()                 # B x B matrix: row i = image i against every caption</code></pre>
+
+<h2>What loss pulls an image toward its own caption?</h2>
+
+<p>A symmetric InfoNCE loss. Image i should pick caption i out of the batch (rows), and caption i should pick image i (columns). This is cross-entropy in both directions with the diagonal as target.</p>
+
+<p class="code-file">q2_clip_flickr8k_colab.py</p>
+<pre><code>def clip_loss(logits):
+    # Symmetric InfoNCE. Image i should pick caption i out of the batch (rows), and caption i should pick
+    # image i (columns). This is cross-entropy in both directions with the diagonal as target.
+    targets = torch.arange(logits.size(0), device=logits.device)
+    return 0.5 * (F.cross_entropy(logits.float(), targets) + F.cross_entropy(logits.float().t(), targets))</code></pre>
+
+<h2>Which three models were compared, and how were they trained?</h2>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Model</th><th>Vision encoder (timm, ImageNet)</th><th>Text encoder (Hugging Face)</th><th class="num">Parameters</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>M1 (small)</td><td>ResNet-18</td><td>DistilBERT-base-uncased</td><td class="num">78.0 M</td></tr>
+    <tr><td>M2 (medium)</td><td>ResNet-34</td><td>BERT-base-uncased</td><td class="num">131.2 M</td></tr>
+    <tr><td>M3 (large)</td><td>ResNet-50</td><td>RoBERTa-base</td><td class="num">149.0 M</td></tr>
+  </tbody>
+</table>
+</div>
+
+<p class="code-file">q2_clip_flickr8k_colab.py</p>
+<pre><code>CONFIGS = [
+    # (tag, vision encoder, text encoder, gradient checkpointing)
+    ("M1: ResNet-18 + DistilBERT", "resnet18", "distilbert/distilbert-base-uncased", False),
+    ("M2: ResNet-34 + BERT-base",  "resnet34", "google-bert/bert-base-uncased", False),
+    ("M3: ResNet-50 + RoBERTa-base", "resnet50", "FacebookAI/roberta-base", LOW_MEM_GPU),
+]</code></pre>
+
+<ul>
+  <li><strong>Data:</strong> Flickr8k, 6,000 train / 1,000 validation / 1,000 test images, 5 captions each. Each epoch uses one random caption per image.</li>
+  <li><strong>Same recipe and budget for all three models.</strong></li>
+  <li><strong>Training:</strong> AdamW with learning rates 1e-4 (image encoder), 1e-5 (text encoder) and 1e-3 (heads); batch 32; 8 epochs. Models were trained one after another on a Colab Tesla T4 with FP16 mixed precision. The weights from the best validation epoch are evaluated.</li>
+</ul>
+
+<p>Using one randomly chosen caption per image means a batch never holds the same image twice, so the &ldquo;diagonal = positive&rdquo; targets are exact. Over many epochs, every caption still gets used.</p>
+
+<p class="code-file">q2_clip_flickr8k_colab.py</p>
+<pre><code>    head_params = list(model.image_projection.parameters()) + list(model.text_projection.parameters()) + [model.logit_scale]
+    optim = torch.optim.AdamW([
+        {"params": model.image_encoder.parameters(), "lr": 1e-4},
+        {"params": model.text_encoder.parameters(), "lr": 1e-5},
+        {"params": head_params, "lr": 1e-3},
+    ], weight_decay=1e-3)
+    sched = torch.optim.lr_scheduler.ReduceLROnPlateau(optim, mode="min", patience=1, factor=0.8)
+    scaler = torch.amp.GradScaler("cuda", enabled=(AMP_DTYPE == torch.float16))   # no-op under BF16
+    ...
+    for epoch in range(EPOCHS):
+        model.train()
+        perm = torch.randperm(len(train_imgs))
+        cap_choice = torch.randint(0, 5, (len(train_imgs),))        # one random caption per image this epoch
+        losses = []
+        for i in range(0, len(perm) - BATCH + 1, BATCH):             # drop the last incomplete batch
+            idx = perm[i:i + BATCH]
+            x = to_model_input(train_imgs[idx])
+            ids = tr_ids[idx, cap_choice[idx]].to(device)
+            mask = tr_mask[idx, cap_choice[idx]].to(device)
+            with torch.autocast("cuda", dtype=AMP_DTYPE):
+                logits = model(x, ids, mask)
+            loss = clip_loss(logits)
+            optim.zero_grad(set_to_none=True)
+            scaler.scale(loss).backward()
+            scaler.step(optim)
+            scaler.update()
+            losses.append(loss.item())</code></pre>
+
+<h2>What should a larger model change?</h2>
+
+<p>Large encoder should help retrieval but with only 6000 training images the gains would be modest and larger model may overfit. Vision model likely matters more, ResNet-50 has richer ImageNet features (2048-d) than ResNet-18 (512-d) and every text encoder is already a strong pretrained model.</p>
+
+<p>Zero-shot classification should be better for common scenes (dogs, bikes) and noisier for rare classes (basketball, pool). Caption prompts should retrieve well, prompts on fine attributes should be harder.</p>
+
+<h2>How is retrieval measured?</h2>
+
+<p>Recall@K (%) = share of queries whose correct match is in the top K. T&rarr;I: each of the 5,000 test captions searches the 1,000 test images. I&rarr;T: each image searches the 5,000 captions (a hit is any of its own 5). Chance R@1 is 0.1 % (T&rarr;I).</p>
+
+<p class="code-file">q2_clip_flickr8k_colab.py</p>
+<pre><code>def retrieval_metrics(img_emb, txt_emb, ks=(1, 5, 10)):
+    # img_emb: N x d, txt_emb: 5N x d (captions of image i are rows 5i..5i+4)
+    sims = txt_emb @ img_emb.t()                                     # 5N x N
+    n = img_emb.size(0)
+    owner = torch.arange(n, device=sims.device).repeat_interleave(5)
+    rank_t2i = (sims &gt; sims[torch.arange(5 * n), owner].unsqueeze(1)).sum(1)   # 0 = own image ranked first
+    res = {f"T2I R@{k}": (rank_t2i &lt; k).float().mean().item() * 100 for k in ks}
+    sims_i2t = sims.t()                                             # N x 5N
+    own = sims_i2t.view(n, n, 5)[torch.arange(n), torch.arange(n)]  # N x 5 scores of each image's own captions
+    best_own = own.max(1).values
+    rank_i2t = (sims_i2t &gt; best_own.unsqueeze(1)).sum(1)
+    res.update({f"I2T R@{k}": (rank_i2t &lt; k).float().mean().item() * 100 for k in ks})
+    return res</code></pre>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Model</th><th class="num">T&rarr;I R@1</th><th class="num">T&rarr;I R@5</th><th class="num">T&rarr;I R@10</th><th class="num">I&rarr;T R@1</th><th class="num">I&rarr;T R@5</th><th class="num">I&rarr;T R@10</th><th class="num">Zero-shot acc.</th><th class="num">Best epoch</th><th class="num">Train time</th><th class="num">Peak GPU mem</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>untrained M1 (random heads)</td><td class="num">0.1</td><td class="num">0.4</td><td class="num">1.1</td><td class="num">0.3</td><td class="num">0.6</td><td class="num">1.2</td><td class="num">8.3 %</td><td class="num">&ndash;</td><td class="num">&ndash;</td><td class="num">&ndash;</td></tr>
+    <tr><td>M1 ResNet-18 + DistilBERT</td><td class="num">15.5</td><td class="num">40.4</td><td class="num">55.6</td><td class="num">18.5</td><td class="num">44.8</td><td class="num">58.2</td><td class="num">78.3 %</td><td class="num">6</td><td class="num">3.0 min</td><td class="num">1.9 GiB</td></tr>
+    <tr><td>M2 ResNet-34 + BERT-base</td><td class="num">15.9</td><td class="num">43.0</td><td class="num">57.7</td><td class="num">20.2</td><td class="num">44.9</td><td class="num">57.5</td><td class="num">85.6 %</td><td class="num">8</td><td class="num">4.8 min</td><td class="num">3.2 GiB</td></tr>
+    <tr><td>M3 ResNet-50 + RoBERTa-base</td><td class="num">20.3</td><td class="num">49.4</td><td class="num">63.9</td><td class="num">26.7</td><td class="num">51.5</td><td class="num">64.3</td><td class="num">77.5 %</td><td class="num">8</td><td class="num">6.3 min</td><td class="num">4.3 GiB</td></tr>
+  </tbody>
+</table>
+</div>
+<p class="table-note">Table 1. Retrieval and zero-shot classification on the test set. The untrained row (pretrained encoders with random projection heads) confirms that the evaluation starts at chance.</p>
+
+<h2>Does increasing scale improve retrieval?</h2>
+
+<p>Retrieval improves with scale, mostly M2 to M3. M3 has lowest validation loss at every epoch. Going from DistilBERT to BERT with slightly deeper ResNet (M1 &rarr; M2) gave little, the jump to ResNet-50 (2048-d) gave most. The vision encoder seems the bottleneck, although each step changes both encoders.</p>
+
+<figure>
+  <img src="img/clip-flickr8k/loss-curves.png" alt="Left: training (dashed) and validation (solid) contrastive loss per epoch for M1, M2 and M3 over 8 epochs; M3 has the lowest validation loss at every epoch, M2 is next, and M1's validation loss reaches its minimum at epoch 6 and then rises. Right: the learned softmax temperature per epoch for the three models.">
+  <figcaption>Figure 1. Training (dashed) and validation (solid) contrastive loss per epoch, and the learned softmax temperature. Best validation loss: M1 1.021 (epoch 6, then rising), M2 0.888 (epoch 8), M3 0.849 (epoch 8).</figcaption>
+</figure>
+
+<h2>How can a CLIP model classify images it was never given labels for?</h2>
+
+<p>Flickr8k has no class labels, so labels come from the captions. A test image gets class k if at least 2 of its 5 captions mention k and none mention another class (374 test images qualify). The model never trains on these labels. The model then labels each such image by comparing its image embedding with the text embeddings of <code>"a photo of {class}"</code>. Chance level is 12.5 %.</p>
+
+<p class="code-file">q2_clip_flickr8k_colab.py</p>
+<pre><code>ZS_CLASSES = {
+    "a dog":                         r"\b(dog|dogs|puppy|puppies)\b",
+    "a person riding a bicycle":     r"\b(bike|bikes|bicycle|bicycles|biker|bikers|bicyclist|cyclist|bmx)\b",
+    "a surfer riding a wave":        r"\b(surfer|surfers|surfing|surfboard|surfs)\b",
+    "people in the snow":            r"\b(snow|snowy|skier|skiers|skiing|snowboarder|snowboarding)\b",
+    "a soccer or football game":     r"\b(soccer|football)\b",
+    "a person climbing a rock wall": r"\b(climb|climbs|climbing|climber|climbers)\b",
+    "a basketball game":             r"\b(basketball)\b",
+    "a child in a swimming pool":    r"\b(pool)\b",
+}
+
+
+def pseudo_label(caps):
+    hits = {k: sum(bool(re.search(p, c.lower())) for c in caps) for k, p in ZS_CLASSES.items()}
+    present = [k for k, h in hits.items() if h &gt; 0]
+    if len(present) == 1 and hits[present[0]] &gt;= 2:
+        return present[0]
+    return None</code></pre>
+
+<p class="code-file">q2_clip_flickr8k_colab.py</p>
+<pre><code>    # zero-shot classification
+    cls_emb = embed_texts(model, tokenizer, [f"a photo of {c}" for c in class_names])
+    probs = (100 * img_emb[zs_idx.to(device)] @ cls_emb.t()).softmax(-1).cpu()
+    pred = probs.argmax(1)
+    out["zs_acc"] = (pred == zs_lab).float().mean().item() * 100</code></pre>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Class (text prompt: &ldquo;a photo of {class}&rdquo;)</th><th class="num">Test images</th><th class="num">M1</th><th class="num">M2</th><th class="num">M3</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>a dog</td><td class="num">204</td><td class="num">77.0</td><td class="num">82.4</td><td class="num">71.6</td></tr>
+    <tr><td>a person riding a bicycle</td><td class="num">42</td><td class="num">78.6</td><td class="num">92.9</td><td class="num">78.6</td></tr>
+    <tr><td>a surfer riding a wave</td><td class="num">17</td><td class="num">88.2</td><td class="num">94.1</td><td class="num">100.0</td></tr>
+    <tr><td>people in the snow</td><td class="num">33</td><td class="num">66.7</td><td class="num">81.8</td><td class="num">66.7</td></tr>
+    <tr><td>a soccer or football game</td><td class="num">26</td><td class="num">76.9</td><td class="num">84.6</td><td class="num">92.3</td></tr>
+    <tr><td>a person climbing a rock wall</td><td class="num">23</td><td class="num">78.3</td><td class="num">91.3</td><td class="num">87.0</td></tr>
+    <tr><td>a basketball game</td><td class="num">15</td><td class="num">100.0</td><td class="num">93.3</td><td class="num">100.0</td></tr>
+    <tr><td>a child in a swimming pool</td><td class="num">14</td><td class="num">92.9</td><td class="num">92.9</td><td class="num">92.9</td></tr>
+    <tr><td><strong>overall</strong></td><td class="num">374</td><td class="num">78.3</td><td class="num">85.6</td><td class="num">77.5</td></tr>
+  </tbody>
+</table>
+</div>
+<p class="table-note">Table 2. Zero-shot classification: accuracy per class (%).</p>
+
+<figure>
+  <img src="img/clip-flickr8k/zero-shot-examples.png" alt="A grid of test images, each labeled with its caption-derived true class and the class predicted by M1, M2 and M3 together with the predicted probability.">
+  <figcaption>Figure 2. Zero-shot examples: true label and each model's prediction (with probability).</figcaption>
+</figure>
+
+<h2>Why doesn't zero-shot accuracy grow with scale?</h2>
+
+<p>Zero-shot doesn't grow with scale: M2 85.6% &gt; M1 78.3% &asymp; M3 77.5%. M3's gap comes from the dog class, M3 is better on surfing, soccer, basketball. Short prompts differ from the long Flickr8k captions the text encoders were tuned on.</p>
+
+<h2>Which text prompts retrieve well?</h2>
+
+<p>Each prompt is embedded and the most similar test images are retrieved. To compare prompts without only eyeballing them, a keyword hit rate counts the fraction of the top-9 images whose own captions match the prompt's keywords. With 9 images, one image = 11 points. Eight candidate prompts were tried; the two shown in the image grids were kept because they retrieve well and show clear differences between the models.</p>
+
+<p class="code-file">q2_clip_flickr8k_colab.py</p>
+<pre><code># Candidate retrieval prompts and the caption keywords that define a "hit" (every regex must match one caption).
+PROMPTS = {
+    "a dog running on the beach":                 [r"\b(dog|dogs)\b", r"\b(beach|sand|sandy|ocean|shore|surf)\b"],
+    "a black dog swimming in the water":          [r"\bblack\b", r"\b(dog|dogs)\b", r"\b(swim|swims|swimming|water|lake|river|pool)\b"],
+    "children playing soccer on a field":         [r"\b(soccer|football)\b"],
+    "a man riding a bike on a dirt trail":        [r"\b(bike|bicycle|biker|bicyclist|cyclist)\b", r"\b(dirt|trail|path|mud|muddy|hill)\b"],
+    "a skier going down a snowy mountain":        [r"\b(ski|skis|skier|skiing|snowboarder|snowboarding)\b"],
+    "a surfer riding a big wave":                 [r"\b(surfer|surfing|surfboard|surfs)\b"],
+    "a little girl in a pink dress":              [r"\bgirl\b", r"\bpink\b"],
+    "a crowd of people at a concert":             [r"\b(crowd|concert|band|stage|audience)\b"],
+}
+
+
+def prompt_hit(caps, regexes):
+    return any(all(re.search(r, c.lower()) for r in regexes) for c in caps)</code></pre>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Prompt</th><th class="num">M1</th><th class="num">M2</th><th class="num">M3</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>a dog running on the beach (shown in the grids)</td><td class="num">67</td><td class="num">56</td><td class="num">89</td></tr>
+    <tr><td>a black dog swimming in the water</td><td class="num">78</td><td class="num">56</td><td class="num">67</td></tr>
+    <tr><td>children playing soccer on a field</td><td class="num">89</td><td class="num">67</td><td class="num">100</td></tr>
+    <tr><td>a man riding a bike on a dirt trail (shown in the grids)</td><td class="num">67</td><td class="num">67</td><td class="num">78</td></tr>
+    <tr><td>a skier going down a snowy mountain</td><td class="num">67</td><td class="num">89</td><td class="num">67</td></tr>
+    <tr><td>a surfer riding a big wave</td><td class="num">78</td><td class="num">89</td><td class="num">89</td></tr>
+    <tr><td>a little girl in a pink dress</td><td class="num">22</td><td class="num">22</td><td class="num">22</td></tr>
+    <tr><td>a crowd of people at a concert</td><td class="num">56</td><td class="num">56</td><td class="num">67</td></tr>
+    <tr><td><strong>mean over 8 prompts</strong></td><td class="num">65.5</td><td class="num">62.8</td><td class="num">72.4</td></tr>
+  </tbody>
+</table>
+</div>
+<p class="table-note">Table 3. Prompt experiments: keyword hit rate among the top 9 retrieved test images (%).</p>
+
+<p>Concrete scenes common in Flickr8k (dogs, soccer, beaches, surfing) work well for every model; fine attribute prompts such as &ldquo;a little girl in a pink dress&rdquo; are hard to learn from 6k images.</p>
+
+<p>In the grids below, each row shows one model's top 6 test images, with the cosine similarity above each image. Green border = at least one of the image's own captions contains the prompt's keywords; red = it does not. The keyword check is strict, so a few red images still fit the prompt visually.</p>
+
+<figure>
+  <img src="img/clip-flickr8k/prompt-dog-beach.png" alt="Three rows of six test images, one row each for M1, M2 and M3, retrieved for the prompt a dog running on the beach, with the cosine similarity above each image and a green or red border marking whether the image's own captions contain the prompt's keywords. M3's six images all show dogs on a beach; M1's and M2's rows include beach scenes without dogs.">
+  <figcaption>Figure 3. Prompt 1: &ldquo;a dog running on the beach&rdquo;.</figcaption>
+</figure>
+
+<p>For &ldquo;a dog running on the beach&rdquo;, M3's top 6 are all dogs on a beach while M1 and M2 include beach scenes without dogs (sunset).</p>
+
+<figure>
+  <img src="img/clip-flickr8k/prompt-bike-trail.png" alt="Three rows of six test images, one row each for M1, M2 and M3, retrieved for the prompt a man riding a bike on a dirt trail, with the cosine similarity above each image and a green or red border marking whether the image's own captions contain the prompt's keywords.">
+  <figcaption>Figure 4. Prompt 2: &ldquo;a man riding a bike on a dirt trail&rdquo;.</figcaption>
+</figure>
+
+<h2>What does the extra scale cost?</h2>
+
+<p>Cost from M1 to M3: parameters &times;1.9, time &times;2.1, memory &times;2.2 (Table 1). To fit M3 on a smaller GPU, gradient checkpointing keeps only some activations and recomputes the rest in the backward pass. The gradients are the same; it costs extra compute but saves a lot of memory.</p>
+
+<p class="code-file">q2_clip_flickr8k_colab.py</p>
+<pre><code>    if grad_ckpt:
+        # Gradient checkpointing keeps only some activations and recomputes the rest in the backward pass.
+        # The gradients are the same; it costs extra compute but saves a lot of memory. M3 needs it to fit on a 6 GB
+        # GPU next to the ~2.4 GB of weights + AdamW state for its 150M parameters.
+        model.image_encoder.model.set_grad_checkpointing(True)
+        model.text_encoder.model.gradient_checkpointing_enable()</code></pre>

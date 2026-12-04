@@ -1,0 +1,251 @@
+<p>Supervised fine-tuning (SFT) of a pretrained language model on worked examples, with low-rank adaptation (LoRA) instead of updating all the weights. The base model is Qwen2.5-0.5B (not the Instruct version), and the task is problems of the form (a + b) &middot; c. The question behind the experiment: does SFT teach the model arithmetic, teach it how to express arithmetic it already knows, or both?</p>
+
+<h2>What is the task?</h2>
+
+<ul>
+  <li><strong>Data:</strong> all 99 &times; 99 &times; 8 = 78,408 triples (a, b &isin; [1, 99], c &isin; [2, 9]), shuffled with seed 0. Triples are kept in order if their unordered key (min(a,b), max(a,b), c) is new, which makes the splits disjoint including swapped a and b. Split: 1,000 train / 100 validation / 100 test.</li>
+  <li><strong>Prompt:</strong> <code>"Question: (a + b) * c = ?\nAnswer:\n"</code>. <strong>Completion:</strong> <code>"a + b = s\ns * c = p\nFinal: p"</code> plus the end-of-sequence token.</li>
+</ul>
+
+<p class="code-file">q3_lora_arithmetic.py</p>
+<pre><code>all_triples = [(a, b, c) for a in range(1, 100) for b in range(1, 100) for c in range(2, 10)]
+rng = random.Random(SEED)
+rng.shuffle(all_triples)
+
+used_keys, picked = set(), []
+for a, b, c in all_triples:
+    key = (min(a, b), max(a, b), c)
+    if key in used_keys:
+        continue
+    used_keys.add(key)
+    picked.append((a, b, c))
+    if len(picked) == 1200:
+        break
+
+test_set, val_set, train_set = picked[:100], picked[100:200], picked[200:]</code></pre>
+
+<p>Because the keys are unique, a test problem <code>(17+24)*3</code> can never show up in training as <code>(24+17)*3</code>.</p>
+
+<p class="code-file">q3_lora_arithmetic.py</p>
+<pre><code>def make_prompt(a, b, c):
+    # The same prompt format is used everywhere: training, validation, test and the before/after comparison.
+    return f"Question: ({a} + {b}) * {c} = ?\nAnswer:\n"
+
+
+def make_completion(a, b, c):
+    s = a + b
+    return f"{a} + {b} = {s}\n{s} * {c} = {s * c}\nFinal: {s * c}"</code></pre>
+
+<h2>How does LoRA adapt a frozen model?</h2>
+
+<p>LoRA turns each targeted linear layer h = Wx into</p>
+
+<blockquote>h = Wx + (&alpha;/r) BAx</blockquote>
+
+<p>W (m &times; n) stays frozen. Only A (r &times; n) and B (m &times; r) are trained. Here, LoRA r = 8, &alpha; = 16 on q_proj and v_proj in all 24 layers, no dropout.</p>
+
+<p class="code-file">q3_lora_arithmetic.py</p>
+<pre><code>lora_cfg = LoraConfig(r=8, lora_alpha=16, target_modules=["q_proj", "v_proj"],
+                      lora_dropout=0.0, bias="none", task_type="CAUSAL_LM")
+model = get_peft_model(base, lora_cfg)
+model.print_trainable_parameters()
+
+n_trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+n_total = sum(p.numel() for p in model.parameters())
+print(f"trainable: {n_trainable:,} / total: {n_total:,} = {100 * n_trainable / n_total:.4f}%")</code></pre>
+
+<h2>Why does a LoRA-adapted layer have r(m + n) trainable parameters and not mn?</h2>
+
+<p>The update is</p>
+
+<blockquote>&Delta;W = (&alpha;/r) &middot; BA &nbsp;&nbsp; with B &isin; &#8477;<sup>m&times;r</sup> (m&middot;r numbers) and A &isin; &#8477;<sup>r&times;n</sup> (r&middot;n numbers)</blockquote>
+
+<p>Only A and B are trained, so the count is mr + rn = r(m + n).</p>
+
+<p>W (m&middot;n numbers) is frozen. &Delta;W is never stored as a free m &times; n matrix; it is built from two small factors, so its rank is at most r.</p>
+
+<p>For q_proj (m = n = 896, r = 8), i.e. 14,336 parameters instead of 802,816, which is 56 times less because r is much smaller than min(m, n).</p>
+
+<p class="code-file">q3_lora_arithmetic.py</p>
+<pre><code># Check r*(m+n) by hand for a single layer.
+attn = base.model.layers[0].self_attn
+for proj in ["q_proj", "v_proj"]:
+    lin = getattr(attn, proj).base_layer
+    m, n = lin.out_features, lin.in_features
+    print(f"{proj}: W is {m}x{n} = {m * n:,} params; LoRA adds r(m+n) = 8*({m}+{n}) = {8 * (m + n):,}")</code></pre>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Quantity</th><th>Value</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>trainable parameters</td><td>540,672 of 494,573,440 = 0.109 %</td></tr>
+    <tr><td>per layer</td><td>q_proj (896 &times; 896): 8 &middot; (896 + 896) = 14,336; v_proj (128 &times; 896): 8 &middot; (128 + 896) = 8,192; (14,336 + 8,192) &times; 24 layers = 540,672</td></tr>
+    <tr><td>training time</td><td>145.5 s for 126 optimizer steps, including validation-loss checks</td></tr>
+    <tr><td>peak GPU memory</td><td>2.34 GiB allocated (3.05 GiB reserved)</td></tr>
+  </tbody>
+</table>
+</div>
+<p class="table-note">Table 1. Trainable parameters, time and memory.</p>
+
+<h2>How is the loss restricted to the answer?</h2>
+
+<p>Loss only on completion and EOS tokens (prompt and padding positions masked with &minus;100); longest sequence 50 tokens (cap 128). Prompt and completion are tokenized separately and then concatenated: <code>prompt_ids + completion_ids + [EOS]</code>. This makes the prompt tokens at training time identical to the tokens the model sees at inference time.</p>
+
+<p class="code-file">q3_lora_arithmetic.py</p>
+<pre><code>def encode(a, b, c):
+    p_ids = tokenizer(make_prompt(a, b, c), add_special_tokens=False)["input_ids"]
+    c_ids = tokenizer(make_completion(a, b, c), add_special_tokens=False)["input_ids"] + [EOS_ID]
+    ids = (p_ids + c_ids)[:MAX_LEN]
+    labels = ([-100] * len(p_ids) + c_ids)[:MAX_LEN]
+    return ids, labels</code></pre>
+
+<p class="code-file">q3_lora_arithmetic.py</p>
+<pre><code>def completion_loss(model, ids, lab, att):
+    # Next-token cross-entropy: the logits at position t predict the token at t+1.
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        logits = model(input_ids=ids, attention_mask=att).logits
+    logits = logits[:, :-1].float()
+    target = lab[:, 1:]
+    return torch.nn.functional.cross_entropy(logits.reshape(-1, logits.size(-1)), target.reshape(-1),
+                                             ignore_index=-100)</code></pre>
+
+<h2>How was the model trained?</h2>
+
+<ul>
+  <li>AdamW at lr 1e-4 with 10 warmup steps and cosine decay, gradient clipping at 1.0. Micro-batch 8 &times; 2 accumulation = 16 per step; 2 epochs = 126 optimizer steps.</li>
+  <li>Only parameters with <code>requires_grad=True</code> (the LoRA A/B matrices) go to the optimizer.</li>
+  <li><strong>Hardware:</strong> NVIDIA RTX A3000 Laptop GPU (6 GB). The frozen base weights are BF16 with BF16 autocast (the GPU supports BF16); adapters and optimizer state are FP32. The training budget was not reduced.</li>
+</ul>
+
+<p class="code-file">q3_lora_arithmetic.py</p>
+<pre><code>EPOCHS, MICRO_BS, ACCUM, LR = 2, 8, 2, 1e-4
+steps_per_epoch = math.ceil(len(train_enc) / (MICRO_BS * ACCUM))
+total_steps = EPOCHS * steps_per_epoch
+WARMUP = 10
+
+optim = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=LR, weight_decay=0.0)
+sched = torch.optim.lr_scheduler.LambdaLR(
+    optim, lambda s: min(1.0, (s + 1) / WARMUP) * 0.5 * (1 + math.cos(math.pi * min(s, total_steps) / total_steps)))
+...
+    for g in range(0, len(micro_batches), ACCUM):
+        model.train()
+        group = micro_batches[g:g + ACCUM]
+        running = 0.0
+        for mb in group:
+            loss = completion_loss(model, *collate(mb)) / len(group)
+            loss.backward()
+            running += loss.item()
+        torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], 1.0)
+        optim.step(); sched.step(); optim.zero_grad(set_to_none=True)</code></pre>
+
+<h2>What should SFT change?</h2>
+
+<p>Base model has never seen the &ldquo;Final: &lt;integer&gt;&rdquo; format, so its strict accuracy before SFT should be close to 0% even if it can do some arithmetic.</p>
+
+<p>After SFT on 1000 worked examples, format compliance should be close to 100% and accuracy should be high as two-digit addition and one-digit multiplication are easy for pretrained LLMs.</p>
+
+<p>Loss should fall very quickly, as most completion tokens follow fixed templates, and then saturate.</p>
+
+<p>Limited training should be enough for learning the output format but not to learn new arithmetic.</p>
+
+<h2>How fast does the loss fall?</h2>
+
+<figure>
+  <img src="img/lora-arithmetic/loss-curve.png" alt="Completion-token cross-entropy on a log scale against optimizer step from 0 to 126 for LoRA SFT on (a+b)*c with Qwen2.5-0.5B, r = 8. Training loss per optimizer step and validation loss every 7 steps both fall from about 0.74 at step 0 to about 0.003 by step 42; afterwards the validation loss levels off near 0.0015 to 0.002 while the training loss fluctuates between about 1e-4 and 1e-2.">
+  <figcaption>Figure 1. Training loss (every step) and validation loss (every 7 steps) against optimizer steps. Validation loss: 0.741 at step 0, 0.0023 by step 49, 0.0016 at the end.</figcaption>
+</figure>
+
+<p>The validation loss falls from 0.74 to about 0.002 within 45 steps as the fixed template tokens are learned, and then levels off.</p>
+
+<h2>How is an answer scored?</h2>
+
+<p>Greedy decoding with at most 48 new tokens. Correct = exactly one line &ldquo;Final: &lt;integer&gt;&rdquo; and that integer is right. Format compliance = exactly one such line.</p>
+
+<p class="code-file">q3_lora_arithmetic.py</p>
+<pre><code>FINAL_RE = re.compile(r"^\s*Final:\s*(-?\d+)\s*$")
+
+
+def score(problems, responses):
+    n = len(problems)
+    compliant = correct = lenient = add_ok = mul_ok = 0
+    for (a, b, c), r in zip(problems, responses):
+        finals = [m.group(1) for m in map(FINAL_RE.match, r.splitlines()) if m]
+        ans = (a + b) * c
+        if len(finals) == 1:
+            compliant += 1
+            correct += int(int(finals[0]) == ans)
+            # step-level diagnostics: does the response contain the correct intermediate lines?
+            add_ok += int(f"{a} + {b} = {a + b}" in r)
+            mul_ok += int(f"{a + b} * {c} = {ans}" in r)
+        lenient += int(re.search(rf"(?&lt;!\d){ans}(?!\d)", r) is not None)
+    return dict(accuracy=correct / n, format=compliant / n, lenient=lenient / n,
+                add_step_ok=add_ok / n, mul_step_ok=mul_ok / n)</code></pre>
+
+<h2>How accurate is the model before and after SFT?</h2>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Model</th><th class="num">Val accuracy</th><th class="num">Val format</th><th class="num">Test accuracy</th><th class="num">Test format</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>pretrained base model, zero-shot (before SFT)</td><td class="num">0.00</td><td class="num">0.00</td><td class="num">0.00</td><td class="num">0.00</td></tr>
+    <tr><td>after LoRA SFT</td><td class="num">0.99</td><td class="num">1.00</td><td class="num">1.00</td><td class="num">1.00</td></tr>
+    <tr><td>extra baseline: pretrained base model with 3 worked examples in the prompt, no training</td><td class="num">0.98</td><td class="num">1.00</td><td class="num">0.98</td><td class="num">1.00</td></tr>
+  </tbody>
+</table>
+</div>
+<p class="table-note">Table 2. Accuracy and format compliance, before and after SFT.</p>
+
+<p>The only error after SFT, out of 200: validation problem (30 + 83) &middot; 8. The model wrote &ldquo;30 + 83 = 113&rdquo; (correct), then &ldquo;113 * 8 = 896&rdquo; (should be 904). The addition step was right in 200/200 cases.</p>
+
+<h2>What do the answers look like before and after SFT?</h2>
+
+<p>These are the first five test problems, chosen before any output was generated.</p>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Problem</th><th class="num">Answer</th><th>Before SFT (greedy, base model)</th><th>After SFT</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>(73 + 33) &middot; 2</td><td class="num">212</td><td>100</td><td>73 + 33 = 106<br>106 * 2 = 212<br>Final: 212</td></tr>
+    <tr><td>(17 + 27) &middot; 4</td><td class="num">176</td><td>17 + 27 = 44<br>44 * 4 = 176<br>The answer is 176</td><td>17 + 27 = 44<br>44 * 4 = 176<br>Final: 176</td></tr>
+    <tr><td>(26 + 55) &middot; 3</td><td class="num">243</td><td>The answer is 185.</td><td>26 + 55 = 81<br>81 * 3 = 243<br>Final: 243</td></tr>
+    <tr><td>(97 + 17) &middot; 4</td><td class="num">456</td><td>The answer is 1000.</td><td>97 + 17 = 114<br>114 * 4 = 456<br>Final: 456</td></tr>
+    <tr><td>(54 + 36) &middot; 2</td><td class="num">180</td><td>100</td><td>54 + 36 = 90<br>90 * 2 = 180<br>Final: 180</td></tr>
+  </tbody>
+</table>
+</div>
+<p class="table-note">Table 3. Five fixed test prompts, before and after SFT.</p>
+
+<h2>Does SFT teach arithmetic, or how to express it?</h2>
+
+<p>Mostly format expression.</p>
+
+<p>Before SFT the base model scores 0% mainly because of format. On (17 + 27) &middot; 4 it already writes correct worked steps (44, then 176) but ends with &ldquo;The answer is 176&rdquo; instead of &ldquo;Final: 176&rdquo;. Elsewhere it guesses (&ldquo;100&rdquo;, &ldquo;The answer is 185&rdquo;). Strict format compliance is zero, 0%.</p>
+
+<p>To separate knowing arithmetic from knowing the format, the unmodified base model is also given a 3-shot prompt: three worked training examples in the target format, followed by the question.</p>
+
+<p class="code-file">q3_lora_arithmetic.py</p>
+<pre><code>fewshot_examples = train_set[:3]
+fewshot_prefix = "".join(make_prompt(*p) + make_completion(*p) + "\n\n" for p in fewshot_examples)
+
+
+def fewshot_prompt(a, b, c):
+    return fewshot_prefix + make_prompt(a, b, c)
+
+
+def cut_at_next_question(r):
+    # A base model keeps writing new "Question:" blocks after its answer; only the first block counts.
+    return r.split("\n\nQuestion:")[0].split("\nQuestion:")[0]</code></pre>
+
+<p>The same frozen model reaches 98% with 3 worked examples in the prompt with no weight updates: 100% format, 100% correct additions, 98% multiplications. So arithmetic is already in the pretrained weights; the model needed the output format and a cue to show steps.</p>
+
+<p>After SFT: 99&ndash;100% accuracy and 100% format. That is barely above the 3-shot baseline, and the one slip is the same multiplication error. SFT turned on an existing skill and fixed the format, so the model works step by step and writes the output format.</p>
+
+<p>The loss curve agrees (Figure 1): the fixed template tokens are learned within about 45 steps, and then the loss levels off. 540k parameters and 2.5 minutes of training is too little to learn multi-digit multiplication from scratch.</p>
+
+<p>By forcing every answer into the step-by-step format, SFT may make computation slightly more reliable than unprompted guessing, but the difference is just one or two problems between 3-shot and SFT, which isn't meaningful.</p>

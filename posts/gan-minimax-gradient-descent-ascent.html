@@ -1,0 +1,109 @@
+<p>Training a GAN means training two networks in opposition: one minimizes an objective that the other maximizes. Two minimax problems in two scalar variables show what changes when gradient descent becomes simultaneous gradient descent/ascent:</p>
+
+<blockquote>(A) &nbsp; min<sub>x</sub> max<sub>y</sub> f(x, y) = 4x<sup>2</sup> &minus; 4y<sup>2</sup><br>
+(B) &nbsp; min<sub>x</sub> max<sub>y</sub> g(x, y) = xy</blockquote>
+
+<p>For each one: why (0, 0) is a saddle point, what the simultaneous updates look like, and which step sizes (if any) bring the iterates back to the saddle point.</p>
+
+<h2>Why is (0, 0) a saddle point of f(x, y) = 4x<sup>2</sup> &minus; 4y<sup>2</sup>?</h2>
+
+<p>&nabla;f = (8x, &minus;8y) which is zero only at (0, 0): (0, 0) is a saddle point. In min-max form, for all x, y:</p>
+
+<blockquote>f(0, y) = &minus;4y<sup>2</sup> &le; 0 = f(0, 0) &le; 4x<sup>2</sup> = f(x, 0)</blockquote>
+
+<p>So, x = 0 is min best response to y = 0 and y = 0 is max best response to x = 0.</p>
+
+<h2>What does simultaneous gradient descent/ascent do on f?</h2>
+
+<p>x descends along &part;f/&part;x while y ascends along &part;f/&part;y, both from the same current point:</p>
+
+<blockquote>x<sub>k+1</sub> = x<sub>k</sub> &minus; &eta;8x<sub>k</sub> = (1 &minus; 8&eta;)x<sub>k</sub><br>
+y<sub>k+1</sub> = y<sub>k</sub> + &eta;(&minus;8y<sub>k</sub>) = (1 &minus; 8&eta;)y<sub>k</sub><br>
+(x<sub>k+1</sub>, y<sub>k+1</sub>) = (1 &minus; 8&eta;)(x<sub>k</sub>, y<sub>k</sub>)</blockquote>
+
+<p>The same update in code, written once for any gradient field:</p>
+
+<p class="code-file">q1_gda_demo.py</p>
+<pre><code>def gda(grad, z0, eta, steps):
+    z = np.array(z0, float)
+    traj = [z.copy()]
+    for _ in range(steps):
+        gx, gy = grad(*z)
+        z = z + eta * np.array([-gx, gy])      # x descends, y ascends (simultaneous)
+        traj.append(z.copy())
+    return np.array(traj)
+
+
+grad_f = lambda x, y: (8 * x, -8 * y)
+grad_g = lambda x, y: (y, x)</code></pre>
+
+<h2>Which step sizes converge on f?</h2>
+
+<p>Convergence requires |1 &minus; 8&eta;| &lt; 1, i.e. 0 &lt; &eta; &lt; 1/4.</p>
+
+<ul>
+  <li>&eta; = 1/8 reaches (0, 0) in a step.</li>
+  <li>At &eta; = 1/4, factor is &minus;1, iterates flip sign.</li>
+  <li>For &eta; &gt; 1/4, diverge.</li>
+</ul>
+
+<p class="code-file">q1_gda_demo.py</p>
+<pre><code># Check the closed forms: A has factor (1 - 8 eta); B grows the norm by sqrt(1 + eta^2) at every step.
+for eta in [0.05, 0.125, 0.24, 0.25, 0.26]:
+    t = gda(grad_f, (1, 1), eta, 50)
+    print(f"A  eta={eta:5.3f}  |1-8eta|={abs(1 - 8 * eta):.3f}  ||z_50||={np.linalg.norm(t[-1]):.3e}")</code></pre>
+
+<h2>Why is (0, 0) a saddle point of g(x, y) = xy?</h2>
+
+<p>&nabla;g = (y, x) which is zero only at (0, 0). g increases along x = y and decrease along x = &minus;y. In min-max form,</p>
+
+<blockquote>g(0, y) = 0 &le; g(0, 0) = 0 &le; g(x, 0) = 0</blockquote>
+
+<p>saddle inequalities hold. (0, 0) is saddle point.</p>
+
+<h2>What does simultaneous gradient descent/ascent do on g?</h2>
+
+<blockquote>x<sub>k+1</sub> = x<sub>k</sub> &minus; &eta;y<sub>k</sub><br>
+y<sub>k+1</sub> = y<sub>k</sub> + &eta;x<sub>k</sub></blockquote>
+
+<p>In matrix form, z<sub>k+1</sub> = Mz<sub>k</sub> with</p>
+
+<blockquote>M = [ 1 &nbsp; &minus;&eta; ; &nbsp; &eta; &nbsp; 1 ]</blockquote>
+
+<h2>Is there any step size that converges on g?</h2>
+
+<p>Eigenvalues of M are 1 &plusmn; i&eta;, so |&lambda;| = &radic;(1 + &eta;<sup>2</sup>) &gt; 1 for every &eta; &gt; 0.</p>
+
+<blockquote>x<sub>k+1</sub><sup>2</sup> + y<sub>k+1</sub><sup>2</sup> = (1 + &eta;<sup>2</sup>)(x<sub>k</sub><sup>2</sup> + y<sub>k</sub><sup>2</sup>)</blockquote>
+
+<p>Every positive step size therefore makes iterates spiral away and no step size converges.</p>
+
+<p class="code-file">q1_gda_demo.py</p>
+<pre><code>for eta in [0.01, 0.1, 0.5]:
+    t = gda(grad_g, (1, 1), eta, 50)
+    print(f"B  eta={eta:5.3f}  sqrt(1+eta^2)^50={np.sqrt(1 + eta ** 2) ** 50:.3f}  "
+          f"||z_50||/||z_0||={np.linalg.norm(t[-1]) / np.linalg.norm(t[0]):.3f}")</code></pre>
+
+<figure>
+  <img src="img/gan-minimax/gda-iterates.png" alt="Three panels. Left, (A) f = 4x^2 - 4y^2: the norm of (x_k, y_k) on a log scale against iteration k for eta = 0.05 and 0.2 (both |1-8eta| = 0.60, falling below 1e-12 by about iteration 55), eta = 0.24 (|1-8eta| = 0.92, falling slowly to about 1e-2 at iteration 60), eta = 0.25 (|1-8eta| = 1.00, flat) and eta = 0.26 (|1-8eta| = 1.08, growing to about 1e2). Middle, (B) g = xy: trajectories in the x-y plane starting at (1, 0) circle the saddle point at the origin and spiral outward, slowly for eta = 0.05 and quickly for eta = 0.2. Right, (B): distance to the saddle point on a log scale against iteration for eta = 0.01, 0.05 and 0.2, all growing, at rate sqrt(1+eta^2) per step.">
+  <figcaption>Figure 1. Simultaneous gradient descent/ascent from q1_gda_demo.py. Left: on f, the distance to the saddle point shrinks by |1 &minus; 8&eta;| per step, so it converges only for 0 &lt; &eta; &lt; 1/4. Middle: on g, the iterates rotate around (0, 0) and spiral outward. Right: on g, the distance to the saddle point grows by &radic;(1 + &eta;<sup>2</sup>) per step for every &eta;.</figcaption>
+</figure>
+
+<h2>Why is training two networks in opposition harder than training one?</h2>
+
+<p>Training one network follows &minus;&nabla;L, its Jacobian is symmetric so eigenvalues are real. Near minimum, a small enough step decreases L and converges.</p>
+
+<p>In min-max form, the update field is (&minus;&nabla;<sub>x</sub>f, +&nabla;<sub>y</sub>f). Its Jacobian</p>
+
+<blockquote>[ &minus;f<sub>xx</sub> &nbsp; &minus;f<sub>xy</sub> ; &nbsp; f<sub>yx</sub> &nbsp; f<sub>yy</sub> ]</blockquote>
+
+<p>is not symmetric, creates complex eigenvalues, that's rotation. No quantity is guaranteed to decrease, so loss doesn't tell if converging.</p>
+
+<ul>
+  <li><strong>(A)</strong> has no interaction, f<sub>xy</sub> = 0, splits into two minimization problems and converges for small &eta;.</li>
+  <li><strong>(B)</strong> is pure interaction, each step depends on previous steps, results in simultaneous step to overshoot and iterates spiral away.</li>
+</ul>
+
+<h2>What does this mean for GANs?</h2>
+
+<p>In GAN, generator and discriminator are coupled in same way, resulting in oscillation, non-convergence, sensitivity to learning rates.</p>
