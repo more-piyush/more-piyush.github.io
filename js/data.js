@@ -48,7 +48,7 @@ const DATA = {
       slug: "digital-platforms-built-on-human-needs",
       title: "How Digital Platforms Are Built on Human Needs",
       date: "2026-12-15",
-      excerpt: "Instagram isn't the only problem — pleasure and instant gratification, curiosity, habits, social belonging, novelty, emotional escape, convenience and fear of missing out, and how digital platforms build on each of them.",
+      excerpt: "Pleasure and instant gratification, curiosity, habits, social belonging, novelty, emotional escape, convenience and fear of missing out, and how digital platforms build on each of them.",
       tags: ["Psychology", "Notes"],
       category: "Non-Technical"
     },
