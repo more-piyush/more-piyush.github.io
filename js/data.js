@@ -45,6 +45,14 @@ const DATA = {
 
   blogPosts: [
     {
+      slug: "lora-grpo-arithmetic-reasoning",
+      title: "A 0.96M-Parameter LoRA Adapter for Arithmetic Reasoning",
+      date: "2026-12-15",
+      excerpt: "Teaching Qwen2.5-0.5B-Instruct integer arithmetic with under a million LoRA parameters: an SFT warm start on the model's own filtered replies, step-by-step formats that fix two-digit products, and GRPO that makes correct replies reliable — 99.67% on validation and 99.29% on Kaggle's private leaderboard.",
+      tags: ["LLMs", "Reinforcement Learning", "LoRA"],
+      category: "Technical"
+    },
+    {
       slug: "digital-platforms-built-on-human-needs",
       title: "How Digital Platforms Are Built on Human Needs",
       date: "2026-12-15",

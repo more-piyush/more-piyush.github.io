@@ -1,0 +1,535 @@
+<p>Improving Qwen2.5-0.5B-Instruct [1] on integer arithmetic by training at most 1,000,000 LoRA parameters [2] with GRPO [3] on 1,800 labeled questions. Each test question gets one greedy completion of at most 128 new tokens that must end with a line FINAL: &lt;integer&gt;, scored by exact match. Work done with Shreyas Sankpal; the code is at <a href="https://github.com/more-piyush/LoRA-GRPO-Arithmetic">github.com/more-piyush/LoRA-GRPO-Arithmetic</a>.</p>
+
+<p>Our final adapter has 964,608 parameters and reaches 99.67% on the 300 validation questions (easy 100%, medium 100%, hard 99%), against 46.33% for the frozen model and 47.00% for the supplied GRPO baseline, and 99.29% on Kaggle's private leaderboard (97.78% public). Main findings:</p>
+
+<ul>
+  <li><strong>GRPO from the frozen model has almost nothing to learn from.</strong> The model answers in one step without working, so on hard questions all samples of a group usually get the same reward. 66% of the supplied baseline's groups gave no gradient and it moved validation accuracy by 0.7 points. Our GRPO from the frozen model reached 52.3%, with hard questions still at 6%: it learned to drop the working.</li>
+  <li><strong>The model can already solve most questions; it has to be shown its own good answers.</strong> Fine-tuning on one correct, plainly formatted reply per training question, sampled from the frozen model and kept only if it matched the training label, raised validation accuracy from 46% to 93% in about one minute of training.</li>
+  <li><strong>How the model writes its working decides the hard questions.</strong> 19 of the round-1 model's 21 errors were two-digit products computed in one step. Replies that split the second factor by its digits (47 * 76 = 47 * 70 + 47 * 6) raised a * b - c from 60% to 88% and overall accuracy from 93.0% to 97.7% (p = 0.004). After GRPO, most remaining errors were partial products, carries and borrows inside lines that chain several operations, steps the model gets right when asked alone. Writing one operation per line raised accuracy after GRPO from 98.67% to 99.67%. GRPO does not find such formats by itself: started from the round-1 model it still multiplies in one step and ends at 94.67%, but showing the format once in a few-shot prompt while collecting round 1 is enough (99.00%).</li>
+  <li><strong>GRPO makes correct replies reliable.</strong> 250 GRPO steps that concentrate on the questions the model still gets wrong raised the mean accuracy of sampled replies from 93.33% to 99.08%, and greedy accuracy from 99.00% to 99.67%. None of the single changes to the GRPO recipe in Table 5 does significantly better.</li>
+  <li><strong>Measure the noise before reading a difference.</strong> One validation question is 0.33 points, and bf16 instead of fp32 inference changes about one prediction in 150. Four seeds of one recipe score 98.33% to 98.67%, and the best single GRPO variation (99.33%, with the original GRPO's sequence-mean loss) was seed luck: over four seeds that loss ties ours. We compare models with exact McNemar tests on the same questions, and recipes over four seeds: every seed of the final recipe beats every seed of the round-2 recipe on sampled accuracy (p = 0.014).</li>
+</ul>
+
+<h2>What kind of arithmetic questions are these, and how are answers scored?</h2>
+
+<p>Every question follows one of six templates (Table 1) with two-digit numbers a, b, c and one-digit numbers d, e, and every split has the same number of questions per template. We trained only on the training questions and their labels; validation questions were used only for evaluation and model selection, and test questions only to write the submission. At 98% accuracy, one validation accuracy has a standard error of 0.8 points, so two models are compared with an exact McNemar test [11] on the questions exactly one of them answers correctly.</p>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Template (difficulty)</th><th>Example</th><th class="num">Frozen, greedy</th><th class="num">Frozen, pass@8</th><th class="num">Final model (val.)</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>a + b (easy)</td><td>55 + 74</td><td class="num">98%</td><td class="num">100%</td><td class="num">100%</td></tr>
+    <tr><td>a - b (easy)</td><td>47 - 10</td><td class="num">100%</td><td class="num">100%</td><td class="num">100%</td></tr>
+    <tr><td>a * d (medium)</td><td>68 * 2</td><td class="num">86%</td><td class="num">96%</td><td class="num">100%</td></tr>
+    <tr><td>a + d * e (medium)</td><td>78 + 3 * 7</td><td class="num">0%</td><td class="num">20%</td><td class="num">100%</td></tr>
+    <tr><td>(a - b) * d (hard)</td><td>(83 - 42) * 2</td><td class="num">4%</td><td class="num">16%</td><td class="num">100%</td></tr>
+    <tr><td>a * b - c (hard)</td><td>24 * 44 - 97</td><td class="num">0%</td><td class="num">4%</td><td class="num">98%</td></tr>
+  </tbody>
+</table>
+</div>
+<p class="table-note">Table 1. Question templates (each 1/6 of every split). Frozen model: greedy accuracy and pass@8 (any of 8 samples at temperature 1 correct) on 50 training questions per template, starter prompt.</p>
+
+<p>The answer parser comes unchanged from the starter kit. It requires exactly one explicit final marker, on the final nonempty line; anything else is invalid and counts as wrong.</p>
+
+<p class="code-file">reward.py</p>
+<pre><code>INVALID = -999999
+
+
+def parse_answer(text):
+    # Require exactly one explicit final marker, on the final nonempty line.
+    if len(re.findall(r'(?im)^\s*FINAL\s*:', text)) != 1:
+        return INVALID
+    match = re.fullmatch(r'FINAL:\s*([+-]?[0-9]{1,6})', text.strip().splitlines()[-1].strip(), re.I)
+    if not match:
+        return INVALID
+    return int(match.group(1))</code></pre>
+
+<h2>Which prompt and decoding settings were used?</h2>
+
+<p>The prompt is fixed for training and inference and never sees the row ID or difficulty. We scored candidate prompts on 300 training questions with the frozen model (Table 2) and kept the starter wording plus &ldquo;Work step by step, one operation per line&rdquo; (steps). Greedy accuracy is the same as with the starter prompt, but under sampling the model shows its working far more often (pass@8 on a * b - c: 26% vs 4%), which is what the warm start needs. Prompts that asked for a tens-and-ones split, or moved the instructions to a system message, broke the format (3% to 33% valid).</p>
+
+<p class="code-file">common.py</p>
+<pre><code>PROMPTS = {
+    'starter': 'Calculate {e}. Use standard order of operations. Show brief working if helpful. '
+               'End with a separate line FINAL: followed by the integer answer. For example: FINAL: 42',
+    'steps': 'Calculate {e}. Use standard order of operations. Work step by step, one operation per line. '
+             'End with a separate line FINAL: followed by the integer answer. For example: FINAL: 42',
+    ...
+}
+PROMPT = 'steps'</code></pre>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Prompt</th><th class="num">Greedy acc.</th><th class="num">Valid format</th><th class="num">Tokens</th><th class="num">Sampled acc.</th><th class="num">pass@8</th><th class="num">pass@8, a * b - c</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>starter (supplied)</td><td class="num">48.0%</td><td class="num">98%</td><td class="num">6</td><td class="num">38.6%</td><td class="num">56%</td><td class="num">4%</td></tr>
+    <tr><td>+ &ldquo;work step by step&rdquo; (ours)</td><td class="num">48.3%</td><td class="num">97%</td><td class="num">6</td><td class="num">27.5%</td><td class="num">66%</td><td class="num">26%</td></tr>
+    <tr><td>+ &ldquo;plain equations, no words&rdquo;</td><td class="num">33.3%</td><td class="num">51%</td><td class="num">12</td><td class="num">20.5%</td><td class="num">56%</td><td class="num">8%</td></tr>
+    <tr><td>+ equations and tens/ones split</td><td class="num">13.7%</td><td class="num">33%</td><td class="num">24</td><td class="num">6.5%</td><td class="num">37%</td><td class="num">12%</td></tr>
+    <tr><td>+ tens/ones split</td><td class="num">3.3%</td><td class="num">6%</td><td class="num">115</td><td class="num">6.6%</td><td class="num">42%</td><td class="num">24%</td></tr>
+    <tr><td>instructions in system message</td><td class="num">3.0%</td><td class="num">3%</td><td class="num">12</td><td class="num">3.8%</td><td class="num">24%</td><td class="num">26%</td></tr>
+  </tbody>
+</table>
+</div>
+<p class="table-note">Table 2. Prompt study with the frozen model on 300 training questions (50 per template). Sampled: temperature 1, 8 replies per question.</p>
+
+<p>Decoding is greedy with at most 128 new tokens. Our script sets every generation field because the checkpoint's defaults include repetition_penalty=1.1, which the starter's predict silently inherits. For the final model it costs one question, and the starter's 64-token cap would cut off most a * b - c replies. Inference runs in fp32 so that predictions do not depend on the GPU's bf16 or fp16 support.</p>
+
+<p class="code-file">common.py</p>
+<pre><code>def greedy_config(tok, max_new_tokens=MAX_NEW_TOKENS):
+    """Plain greedy decoding. Every field is set so the checkpoint's sampling defaults
+    (temperature, top_p, top_k, repetition_penalty) cannot leak in."""
+    from transformers import GenerationConfig
+    return GenerationConfig(do_sample=False, num_beams=1, max_new_tokens=max_new_tokens, repetition_penalty=1.0,
+                            temperature=None, top_p=None, top_k=None,
+                            pad_token_id=tok.pad_token_id, eos_token_id=stop_ids(tok))</code></pre>
+
+<h2>How can a model learn from its own good answers?</h2>
+
+<p>The warm start trains on the model's own replies, filtered by the training label, as in rejection-sampling fine-tuning [4] and STaR [5] (Figure 1a).</p>
+
+<figure>
+  <img src="img/lora-grpo-arithmetic/pipeline.png" alt="(a) SFT warm start in three rounds of rejection sampling on the training questions. Round 1: the frozen model writes 3 prompts x 8 replies at T = 1, up to 3 passes, for the 1,800 training questions; replies whose FINAL answer equals the label and whose working is equations are kept, giving the round-1 SFT model (products in one step, 93.0% validation). Round 2: for the 300 a * b - c questions, the round-1 model continues a digit-split scaffold such as 47 * 76 = 47 * 70 + 47 * 6 =, 8 replies at T = 1; 294 of 300 questions get a correct decomposed reply, giving the round-2 SFT model (product split, chained on one line, 97.7%). Round 3: one operation per line, where code writes each left side and the round-2 model writes each result, for example 47 * 70 = 3290 / 47 * 6 = 282 / 3290 + 282 = 3572 / 3572 - 57 = 3515 / FINAL: 3515; replies are kept if every result is a bare number and FINAL is right, 290 of 300 questions; the final SFT trains a fresh LoRA on one reply per question from all rounds (1,746). (b) GRPO from the final SFT adapter, one step repeated 250 times: 16 questions, skipping ones solved in all 16 samples on the last visit; the policy samples G = 16 replies each at T = 1 with at most 128 tokens; reward against the label is 1 correct, 0.1 well formatted, 0 invalid; advantage A = (r - mean) / std per group, dropping groups with equal rewards; clipped policy gradient with token mean, no KL, LoRA only; then the updated policy samples again.">
+  <figcaption>Figure 1. (a) The SFT warm start uses only training questions, their labels and the model's own replies. (b) One GRPO step. The scaffolds in (a) are never used at inference.</figcaption>
+</figure>
+
+<h3>Round 1: keep the frozen model's correct, plain replies</h3>
+
+<p>In round 1 the frozen model writes 8 replies per training question under each of three prompts (steps, eq, eq_split; temperature 1). We keep replies whose parsed answer equals the label and whose working lines are bare equations, and sample again (up to three passes) for questions without one. 1,532 of 1,800 questions got such a reply, but only 39% of the a * b - c questions, where a single sample was right 1.7% of the time. Fine-tuning on one reply per question gives the round-1 model: 93.0% on validation, but only 60% on a * b - c.</p>
+
+<p class="code-file">sft.py</p>
+<pre><code>PLAIN = re.compile(r'^[0-9+\-*()= ]+$')
+
+
+def is_plain(text):
+    """Every line before FINAL is a bare equation: digits, operators, brackets and '='."""
+    return all(PLAIN.match(l) for l in lines(text)[:-1])
+...
+            for j, (r, p) in enumerate(chunk):
+                attempts[r['id']] += a.samples
+                for t in texts[j * a.samples:(j + 1) * a.samples]:
+                    t = prefixes[j] + t
+                    if parse_answer(t) == r['answer']:
+                        kept[r['id']].append({'prompt': p, 'text': t.strip(), 'plain': is_plain(t),
+                                              'steps': len(lines(t)) - 1, 'scaffold': bool(prefixes[j])})
+        # sample again only where no plain completion with working was found
+        todo = [r for r in todo if not any(k['plain'] and k['steps'] &gt; 0 for k in kept[r['id']])]</code></pre>
+
+<h3>Round 2: split the second factor by its digits</h3>
+
+<p>Round 2 targets that template. 19 of its 21 validation errors were two-digit products written in one step (47 * 76 = 3532). When we started its reply with a split of the second factor, the round-1 model answered 77.3% of the 300 training a * b - c questions correctly, against 60.0% when it multiplied in one step and 43.3% when we split the first factor. We therefore let it continue the scaffold a * b = a * B0 + a * b1 = , written with the tens digit of b followed by a zero and then its ones digit (47 * 76 = 47 * 70 + 47 * 6 = ), for every training a * b - c question (8 replies, temperature 1), and kept the correct replies: 294 of 300 questions got one.</p>
+
+<p>The scaffold only splits the digits of the question, it is used only to collect training data, and the model computes every number; at test time it writes the split itself. Using partial solutions only during training to make hard questions learnable is the idea of QuestA [12]. Trained on one reply per question from both rounds, decomposed where available (1,742 targets), the round-2 model reaches 97.67% (a * b - c 88%).</p>
+
+<p class="code-file">sft.py</p>
+<pre><code>def scaffold(expression):
+    """Reply prefix that splits the second factor of 'a * b - c' into tens and ones by its digits."""
+    if pattern(expression) != 'N * N - N':
+        return ''
+    a, b, _ = re.findall(r'\d+', expression)
+    return f'{a} * {b} = {a} * {b[0]}0 + {a} * {b[1]} = ' if len(b) == 2 and b[1] != '0' else ''</code></pre>
+
+<h3>Round 3: one operation per line</h3>
+
+<p>Round 3 removes the chaining. GRPO from the round-2 warm start reaches 98.67%, but it still writes the whole product on one line (66 * 78 = 66 * 70 + 66 * 8 = 4620 + 528 = 5148), and that is where its errors are. The 18 GRPO runs from this warm start make 85 validation errors: 32 wrong tens products (78 * 90 = 6820), 28 wrong subtractions, 19 wrong sums and 6 errors on other templates. Asked alone, the model answers 12 of the 13 distinct failing steps correctly.</p>
+
+<p>Round 3 therefore collects replies with one operation per line, a line at a time: code writes each left-hand side, from digits of the question or numbers the model itself wrote (47 * 70 = , then 47 * 6 = , then 3290 + 282 = ), and the round-2 model writes each result (8 replies per question, temperature 1, up to three passes). A reply is kept only if every result is a bare number and the final answer equals the label: 290 of the 300 training questions got one, in 2 minutes of sampling.</p>
+
+<p class="code-file">sft.py</p>
+<pre><code>    sub = (lambda p: last_two(p, c)) if plan == 'last2' else (lambda p: [lambda v: f'{v[p]} - {c} = '])
+    if ones == '0':
+        return '', [lambda v: f'{a} * {b} = ', *sub(0), lambda v: 'FINAL: ']
+    return f'{a} * {b} = {a} * {tens} + {a} * {ones}\n', [
+        lambda v: f'{a} * {tens} = ', lambda v: f'{a} * {ones} = ', lambda v: f'{v[0]} + {v[1]} = ',
+        *sub(2), lambda v: 'FINAL: ']</code></pre>
+
+<p class="code-file">sft.py</p>
+<pre><code>                for j, x, t in zip(chunk, lhs, tok.batch_decode(seqs[:, enc.input_ids.shape[1]:], skip_special_tokens=True)):
+                    m = re.fullmatch(r'(\d+)', t.split('\n')[0].strip())
+                    if m is None:  # anything but a bare number: drop the reply
+                        j['alive'] = False
+                        continue
+                    j['text'] += x + m.group(1) + '\n'
+                    j['v'].append(m.group(1))</code></pre>
+
+<h3>How is each SFT stage trained?</h3>
+
+<p>Every SFT stage trains a fresh adapter (same LoRA as below) on one reply per question: 2 epochs, batch 16, learning rate 1e-4 with linear decay, loss on reply tokens only. The final SFT uses all three rounds, the newest format where available (1,746 targets), and reaches 99.00% (a * b - c 94%).</p>
+
+<p class="code-file">sft.py</p>
+<pre><code>            for j, (p, t) in enumerate(zip(prompts, targets)):  # left padding, as in generation
+                s = width - len(p) - len(t)
+                ids[j, s:] = torch.tensor(p + t)
+                attn[j, s:] = 1
+                labels[j, width - len(t):] = torch.tensor(t)
+            ids, attn, labels = ids.cuda(), attn.cuda(), labels.cuda()
+            pos = (attn.cumsum(1) - 1).clamp(min=0)
+            n = max(len(t) for t in targets)  # logits only where there are targets
+            logits = model(input_ids=ids, attention_mask=attn, position_ids=pos, logits_to_keep=n + 1).logits
+            loss = torch.nn.functional.cross_entropy(logits[:, :-1].float().reshape(-1, logits.shape[-1]),
+                                                     labels[:, -n:].reshape(-1), ignore_index=-100)</code></pre>
+
+<h2>How does GRPO turn a reward into a gradient?</h2>
+
+<p>For each question, GRPO [3] samples a group of G replies, scores them with the starter reward (1 if correct, 0.1 if well formatted but wrong, 0 otherwise) and uses the group-normalized reward &Acirc;<sub>i</sub> = (r<sub>i</sub> &minus; mean) / (std + 10<sup>&minus;4</sup>) as the advantage of every token of reply i. We wrote our own trainer (grpo.py, about 280 lines) to control batching and sampling.</p>
+
+<p class="code-file">reward.py</p>
+<pre><code>def outcome_reward(text, answer, format_bonus=0.1):
+    """Starter reward: 1 if correct, format_bonus if well formatted but wrong, else 0."""
+    pred = parse_answer(text)
+    if pred == answer:
+        return 1.0
+    return format_bonus if pred != INVALID else 0.0</code></pre>
+
+<p>It minimizes</p>
+
+<blockquote>L = &minus;(1 / &Sigma;<sub>i</sub>|o<sub>i</sub>|) &Sigma;<sub>i</sub> &Sigma;<sub>t</sub> min(&rho;<sub>it</sub> &Acirc;<sub>i</sub>, clip(&rho;<sub>it</sub>, 1 &minus; 0.2, 1 + 0.28) &Acirc;<sub>i</sub>),<br>
+&rho;<sub>it</sub> = &pi;(o<sub>it</sub> | q, o<sub>i,&lt;t</sub>) / &pi;<sub>old</sub>(o<sub>it</sub> | q, o<sub>i,&lt;t</sub>)</blockquote>
+
+<p>a token-level mean with asymmetric clipping as in DAPO [6], and no KL penalty (DAPO and Dr. GRPO [7] drop it). With one update per batch, &rho; = 1 and the loss is the policy gradient with group-normalized advantages; clipping only matters for multi-epoch updates, which we did not use.</p>
+
+<p class="code-file">grpo.py</p>
+<pre><code>                for m in mbs:
+                    logp = token_logps(model, s_ids[m], s_attn[m], n_comp, T)
+                    mask = s_cm[m].float()
+                    ratio = torch.exp(logp - (old[m] if old is not None else logp.detach()))
+                    A = s_adv[m, None]
+                    clipped = ratio.clamp(1 - cfg['clip_low'], 1 + cfg['clip_high'])
+                    per_tok = -torch.min(ratio * A, clipped * A)
+                    ...
+                    if cfg['loss'] == 'token':  # DAPO: mean over all tokens in the batch
+                        loss = (per_tok * mask).sum() / n_tok
+                    elif cfg['loss'] == 'seq':  # original GRPO: mean per sequence, then over sequences
+                        loss = ((per_tok * mask).sum(1) / mask.sum(1).clamp(min=1)).sum() / n_seq
+                    else:  # Dr. GRPO: constant normaliser
+                        loss = (per_tok * mask).sum() / (n_seq * Lmax)</code></pre>
+
+<h3>What about groups that carry no gradient?</h3>
+
+<p>Two choices target the zero-gradient problem. Groups whose rewards are all equal are removed before the update (the filter of DAPO's dynamic sampling [6], without refilling the batch); they carry no gradient and only dilute the normalizer. And a question answered correctly in all 16 samples on its last visit is skipped on later passes (revisited with probability 0.1), a simple form of online difficulty filtering [8]. After the first pass, sampling concentrates on the questions the model still gets wrong.</p>
+
+<p class="code-file">grpo.py</p>
+<pre><code>        R = rewards.view(-1, G)
+        adv = R - R.mean(1, keepdim=True)
+        std = R.std(1, keepdim=True)
+        if cfg['scale_adv']:
+            adv = adv / (std + 1e-4)
+        informative = (std.squeeze(1) &gt; 1e-6).repeat_interleave(G)
+        keep = informative.clone() if cfg['dynamic_sampling'] else torch.ones_like(informative)</code></pre>
+
+<p class="code-file">grpo.py</p>
+<pre><code>    def solved(self, r):
+        k, h = self.cfg['skip_solved'], self.history[r['id']]
+        return k &gt; 0 and len(h) &gt;= k and min(h[-k:]) == 1.0
+
+    def next(self, n):
+        out, scanned = [], 0
+        while len(out) &lt; n and scanned &lt; 20 * len(self.rows):
+            if not self.queue:
+                w = self.cfg['difficulty_weights'] or {}
+                self.queue = [r for r in self.rows for _ in range(w.get(r['difficulty'], 1))]
+                self.rng.shuffle(self.queue)
+                self.passes += 1
+            r = self.queue.pop()
+            scanned += 1
+            if not self.solved(r) or self.rng.random() &lt; self.cfg['revisit']:
+                out.append(r)
+        return out</code></pre>
+
+<p>Table 3 compares the final configuration with the supplied baseline, which uses TRL 0.18.1 [9].</p>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th></th><th>Ours</th><th>Supplied baseline</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>LoRA</td><td>rank 1 on q, k, v, o; rank 2 on gate, up, down; all 24 layers; &alpha; = 32</td><td>rank 8 on q, v; &alpha; = 16</td></tr>
+    <tr><td>Trainable parameters</td><td>964,608</td><td>540,672</td></tr>
+    <tr><td>Warm start</td><td>SFT on own filtered replies, three rounds</td><td>none</td></tr>
+    <tr><td>Group size; questions per step</td><td>16; 16 (256 replies per step)</td><td>4; 2 (8 replies per step)</td></tr>
+    <tr><td>Sampling</td><td>temperature 1, at most 128 tokens</td><td>temperature 0.9, at most 64 tokens</td></tr>
+    <tr><td>Loss</td><td>token mean, clip (0.2, 0.28), no KL</td><td>sequence mean, clip 0.2, KL &beta; = 0.02</td></tr>
+    <tr><td>Optimizer</td><td>AdamW, lr 2e-5, 10 warmup steps, cosine to 10%, grad. clip 1</td><td>AdamW, lr 2e-5, linear decay</td></tr>
+    <tr><td>Batch filtering</td><td>drop zero-variance groups; skip solved questions</td><td>none</td></tr>
+    <tr><td>Steps</td><td>250 (4,000 question visits, 12 passes)</td><td>150 (300 questions)</td></tr>
+    <tr><td>Training time</td><td>GRPO 29 min, peak 10.2 GB; SFT about 1 min per round; sampling for SFT 45 min</td><td>11 min (GPU shared with another job)</td></tr>
+  </tbody>
+</table>
+</div>
+<p class="table-note">Table 3. Final configuration and the supplied baseline. Times are on one laptop RTX 5080 (16 GB).</p>
+
+<p class="code-file">configs/lines.yaml</p>
+<pre><code># Final model: the GRPO recipe of main.yaml from the round-3 warm start (one operation per line, sft.py lines).
+name: lines
+prompt: steps
+init_adapter: runs/sft_lines/adapter
+steps: 250
+questions: 16
+group: 16
+temperature: 1.0
+max_new_tokens: 128
+lr: 2.0e-5
+schedule: cosine
+warmup: 10
+beta: 0.0
+loss: token
+scale_adv: true
+clip_low: 0.2
+clip_high: 0.28
+skip_solved: 1
+revisit: 0.1
+micro_batch: 16
+eval_every: 25
+eval_at_start: true</code></pre>
+
+<h2>How do you fit a LoRA adapter under a million parameters?</h2>
+
+<p>LoRA adds r(d<sub>in</sub> + d<sub>out</sub>) parameters to each adapted d<sub>out</sub> &times; d<sub>in</sub> matrix. Qwen2.5-0.5B has hidden size 896, MLP size 4,864, and k, v project to 128 dimensions, so one rank costs 1,792 parameters per layer for q and o, 1,024 for k and v, and 5,760 for each MLP matrix. Rank 1 on all seven matrices costs 549,888 parameters; rank 2 on the three MLP matrices brings the total to 964,608.</p>
+
+<p>We followed Schulman et al. [10]: in policy-gradient RL, rank 1 matched full fine-tuning, adapting the MLP matters more than attention, and a fixed &alpha; (32 here) makes the learning rate transfer across ranks.</p>
+
+<p class="code-file">common.py</p>
+<pre><code>LINEAR = ['q_proj', 'k_proj', 'v_proj', 'o_proj', 'gate_proj', 'up_proj', 'down_proj']
+...
+def lora_config(ranks, alpha=32):
+    """ranks: {module_name: rank}. Scaling is alpha / rank for every module."""
+    from peft import LoraConfig
+    base = min(ranks.values())
+    return LoraConfig(task_type='CAUSAL_LM', r=base, lora_alpha=alpha, target_modules=list(ranks),
+                      rank_pattern={k: v for k, v in ranks.items() if v != base},
+                      lora_dropout=0.0, bias='none')</code></pre>
+
+<p class="code-file">sft.py</p>
+<pre><code>    t.add_argument('--ranks', type=json.loads, default={m: (2 if m in ('gate_proj', 'up_proj', 'down_proj') else 1)
+                                                           for m in LINEAR})</code></pre>
+
+<h2>How much does each stage add?</h2>
+
+<p>Table 4 compares the frozen model, the supplied baseline and our stages, all scored on the 300 validation questions. The first and third rows show the frozen model under the starter's script and under ours: the prompt, 128 tokens and plain greedy decoding alone change little. The gain comes from the warm start (SFT only) and GRPO on top of it.</p>
+
+<p>GRPO alone, from the frozen model, reaches 52.33%. Within 10 steps it learns to drop the working (mean reply length falls from 44 to 7 tokens), because short direct answers were the reliably well-formatted ones. That helps a * d (76% to 92%), but hard questions stay at 6% and only 13% to 24% of later groups have any reward variance. From the final warm start, GRPO adds 0.67 points (2 questions against 0, both on a * b - c; p = 0.50), and from the round-2 warm start 1.00 point (4 against 1; p = 0.38). Neither paired test is significant at this size; the sampled replies below show a much larger effect.</p>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Model</th><th class="num">All</th><th class="num">Easy</th><th class="num">Medium</th><th class="num">Hard</th><th class="num">a + d * e</th><th class="num">(a - b) * d</th><th class="num">a * b - c</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>Frozen model (starter script)</td><td class="num">46.33%</td><td class="num">95%</td><td class="num">41%</td><td class="num">3%</td><td class="num">4%</td><td class="num">4%</td><td class="num">2%</td></tr>
+    <tr><td>Supplied GRPO baseline (starter script)</td><td class="num">47.00%</td><td class="num">96%</td><td class="num">42%</td><td class="num">3%</td><td class="num">4%</td><td class="num">4%</td><td class="num">2%</td></tr>
+    <tr><td>Frozen model (our prompt and decoding)</td><td class="num">45.33%</td><td class="num">95%</td><td class="num">39%</td><td class="num">2%</td><td class="num">2%</td><td class="num">4%</td><td class="num">0%</td></tr>
+    <tr><td>GRPO only, from the frozen model</td><td class="num">52.33%</td><td class="num">98%</td><td class="num">53%</td><td class="num">6%</td><td class="num">14%</td><td class="num">10%</td><td class="num">2%</td></tr>
+    <tr><td>SFT round 1 (products in one step)</td><td class="num">93.00%</td><td class="num">100%</td><td class="num">99%</td><td class="num">80%</td><td class="num">98%</td><td class="num">100%</td><td class="num">60%</td></tr>
+    <tr><td>SFT round 2 (product split on one line)</td><td class="num">97.67%</td><td class="num">100%</td><td class="num">99%</td><td class="num">94%</td><td class="num">100%</td><td class="num">100%</td><td class="num">88%</td></tr>
+    <tr><td>SFT round 2 + GRPO</td><td class="num">98.67%</td><td class="num">100%</td><td class="num">100%</td><td class="num">96%</td><td class="num">100%</td><td class="num">100%</td><td class="num">92%</td></tr>
+    <tr><td>SFT only (final warm start, round 3)</td><td class="num">99.00%</td><td class="num">100%</td><td class="num">100%</td><td class="num">97%</td><td class="num">100%</td><td class="num">100%</td><td class="num">94%</td></tr>
+    <tr><td><strong>SFT + GRPO (final)</strong></td><td class="num"><strong>99.67%</strong></td><td class="num">100%</td><td class="num">100%</td><td class="num">99%</td><td class="num">100%</td><td class="num">100%</td><td class="num">98%</td></tr>
+  </tbody>
+</table>
+</div>
+<p class="table-note">Table 4. Validation accuracy (300 questions; 100 per difficulty, 50 per template). Rows other than the two starter-script rows use our exact inference script (fp32, greedy, 128 tokens).</p>
+
+<figure>
+  <img src="img/lora-grpo-arithmetic/templates.png" alt="Grouped bar chart of validation accuracy per question template for the frozen model, the supplied GRPO baseline, GRPO only, SFT round 1, SFT round 2 + GRPO, SFT only (final warm start) and SFT + GRPO (final). On a + b and a - b every model is near 100%. On a * d the frozen model and baseline are near 78 to 80%, GRPO only 92%, and the SFT models 100%. On a + d * e and (a - b) * d the frozen model, baseline and GRPO only stay at 4 to 14% while every SFT model reaches 98 to 100%. On a * b - c the first three are near 2%, SFT round 1 reaches 60%, SFT round 2 + GRPO 92%, SFT only 94% and the final model 98%.">
+  <figcaption>Figure 2. Validation accuracy per question template for each stage in Table 4.</figcaption>
+</figure>
+
+<h2>What happens during GRPO training?</h2>
+
+<p>Figure 3a shows the mean training reward. The supplied baseline fluctuates around 0.4. GRPO from the frozen model climbs to about 0.6 while it learns the format on easy questions, then drops to 0.3 once the sampler skips solved questions and serves the hard ones it cannot solve. Our final run starts near 0.96 because the warm start already solves most training questions, and stays there even as the sampler moves to the hard ones.</p>
+
+<p>Figure 3b shows the share of groups that produce any gradient: about a third for the baseline, well under a quarter for GRPO from the frozen model once it stops showing its working, and 4% for our run after step 25, which is why dropping the other groups saves so much compute. Validation accuracy (Figure 3c) stays between 98.3% and 99.7%, and a * b - c ends at 98%.</p>
+
+<figure>
+  <img src="img/lora-grpo-arithmetic/curves.png" alt="Three panels against GRPO step from 0 to 250. (a) Mean training reward: the supplied baseline fluctuates between about 0.2 and 0.75 over 150 steps; GRPO only rises to about 0.6, then drops to about 0.3 after step 120; SFT + GRPO stays near 0.96 to 1.0 throughout. (b) Share of groups with a learning signal: the baseline fluctuates around 0.3 to 0.5; GRPO only falls from 1.0 to about 0.1 within 25 steps and later rises to 0.2 to 0.3; SFT + GRPO falls from about 0.55 to about 0.05 and stays near zero. (c) Validation accuracy of the final run every 25 steps: overall between 98.3 and 99.7%, a * b - c dipping to 90% at step 25, then 96% and 98% from step 200.">
+  <figcaption>Figure 3. (a) Mean reward of the sampled replies per step (10-step moving average; baseline logged every 5 steps). (b) Share of groups whose rewards differ, the only groups that produce a gradient. (c) Validation accuracy of the final run every 25 steps (bf16 evaluation during training).</figcaption>
+</figure>
+
+<p>Greedy accuracy hides most of GRPO's effect: the mean accuracy of 16 sampled replies per validation question (temperature 1) rose from 93.33% after SFT to 99.08% after GRPO, and from 88.50% to 95.50% on a * b - c (from the round-2 warm start: 92.50% to 98.31%). GRPO makes correct replies far more reliable, which greedy decoding only partly reflects because the warm start's most likely reply was usually already right.</p>
+
+<h2>Which GRPO settings actually matter?</h2>
+
+<p>Table 5 changes one setting of the GRPO recipe at a time. We developed the recipe before round 3, so every variation starts from the round-2 warm start unless stated and is compared with GRPO from that warm start; the first fifteen rows run the unchanged recipe from a round-3 warm start. All runs are scored with the exact inference script.</p>
+
+<h3>Is the final recipe really better, or is it seed luck?</h3>
+
+<p>From the round-3 warm start, the recipe's four seeds score 99.00% to 99.67% greedy and 98.42% to 99.40% sampled, and each of them beats all four seeds from the round-2 warm start (98.33% to 98.67% greedy, 97.96% to 98.35% sampled; exact rank test on sampled accuracy, p = 0.014). One run alone would not show it: seed 0 answers 3 questions the round-2 model misses and misses none that it answers (p = 0.25).</p>
+
+<h3>Do other ways of writing the working help?</h3>
+
+<p>Other round-3 plans (one seed each) fix the step they target and lose elsewhere. The tens product as a one-digit product times 10 (78 * 9 = 702, then 702 * 10 = 7020) scores 99.33% greedy and 99.15% sampled; its two errors are the same products, now wrong as one-digit products (78 * 9 = 682). One-digit facts (70 * 90 = 6300, 8 * 90 = 720, 6300 + 720 = 7020) remove wrong products, but the longer replies miscopy operands (16 of 800 sampled replies have every step right and the plan wrong, such as 15 * 3 in 15 * 15 - 63, the 3 taken from c): 99.00% and 98.79%. With the header line restored, the miscopies vanish and only 4 of 800 replies get a product wrong, but 36 now first go wrong at the final subtraction (99.00%, 98.67%): a better product plan only uncovers the subtraction as the bottleneck. Splitting it as 7566 - 60, 7506 - 8 does worse (98.33%, 98.29%); subtracting through the last two digits (68 - 66 = 2, then 7500 - 2 = 7498) leaves no wrong subtraction, but the model miscopies the split (110 - 71 for 1110; 34 of 800 replies) and scores 98.67% and 98.38%. Leaving half of the training a * b - c questions out of SFT raises the share of groups with signal after step 25 from 4.1% to 6.3% but scores 98.67% and 98.29%: the extra signal does not make up for the lost examples.</p>
+
+<h3>How far can one run mislead?</h3>
+
+<p>The sequence-mean loss of the original GRPO [3] shows how far one run can mislead: its first run was the best GRPO variation (99.33%, 98.77% sampled), the next three scored 98.00% to 98.33% greedy and 97.65% to 98.19% sampled, and over four seeds the two losses tie (98.18% and 98.17% mean sampled accuracy). We therefore read single-run differences below a point as noise.</p>
+
+<h3>What does the warm start contribute?</h3>
+
+<p>Among the GRPO settings, only the warm start matters significantly. Without it GRPO reaches 52.33%. From the round-1 model, which multiplies in one step, it reaches 94.67% (p = 0.008): a * b - c rises from 60% to 68%, but every greedy reply still computes the product in one step, so GRPO made one-step products more accurate and never found the split. No other change is significantly better or worse than the reference (all p &ge; 0.45).</p>
+
+<h3>Longer training, no filtering, KL and the rest</h3>
+
+<p>Training twice as long changed sampled accuracy by +0.33, &minus;0.29 and &minus;0.08 points for seeds 0, 1 and 2: after 250 steps the model already answers every training a * b - c question correctly (greedy), so further passes add variance rather than accuracy. Keeping the zero-variance groups and the solved questions roughly doubled the training time (56 min against 23 to 31 min for the seeds), because every step then back-propagates through all 256 replies, without improving accuracy (97.79% sampled).</p>
+
+<p>Our KL reference is the model without its adapter, as in the supplied baseline, so a KL penalty pulls the policy back toward the frozen model: with &beta; = 0.02 the mean training reward stayed lower (0.988 against 0.994 to 0.997 over the last 25 steps) and accuracy did not improve. Partial credit for trailing digits, the starter's LoRA placement, group sizes 4 and 32, temperature 1.3 and learning rate 5e-5 all stayed within that noise (97.83% to 98.21% sampled).</p>
+
+<p class="code-file">reward.py</p>
+<pre><code>def closeness_reward(text, answer, format_bonus=0.1, partial=0.4):
+    """Outcome reward plus partial credit for wrong answers that share trailing digits with the label.
+
+    Comparing digit strings is a property of the label, not arithmetic on the question.
+    """
+    pred = parse_answer(text)
+    if pred == answer:
+        return 1.0
+    if pred == INVALID:
+        return 0.0
+    p, a = str(abs(pred)), str(abs(answer))
+    same = sum(x == y for x, y in zip(reversed(p), reversed(a)))
+    frac = same / max(len(p), len(a)) if (pred &lt; 0) == (answer &lt; 0) else 0.0
+    return format_bonus + partial * frac</code></pre>
+
+<h3>Can one demonstration replace the scaffolds?</h3>
+
+<p>We also collected round 1 with four worked training questions as earlier chat turns, one an a * b - c reply in the round-3 format; SFT, GRPO and inference keep the steps prompt. It gives 1,782 of 1,800 questions a reply (282 of 300 a * b - c, against 118). The SFT models lead after rounds 1 and 2 (95.00% and 98.67%, against 93.00% and 97.67%) and tie after round 3 (99.00%); after GRPO its four seeds score 98.58% to 98.81% sampled, against 98.42% to 99.40% for the final recipe (exact rank test, p = 0.34). But rounds 2 and 3 are then unnecessary: from the few-shot round-1 model, GRPO writes one operation per line and reaches 99.00% (98.96% sampled; one seed), against 94.67% from the original round-1 model. One demonstration replaces both scaffold rounds, though we chose it knowing the round-3 format.</p>
+
+<p class="code-file">common.py</p>
+<pre><code># Few-shot version of 'steps', used only to collect round-1 SFT data from the frozen model (SFT, GRPO and
+# inference keep PROMPT). Each example is a user turn with the 'steps' instruction and an assistant turn in the
+# final model's format: plain equations, one operation per line for a * b - c. All four questions come from
+# data/train.csv and none appears in validation.csv or test.csv; the answers are their training labels.
+FEWSHOT_EXAMPLES = [
+    ('76 * 9', '76 * 9 = 684\nFINAL: 684'),
+    ('54 + 5 * 9', '54 + 5 * 9 = 54 + 45 = 99\nFINAL: 99'),
+    ('(45 - 13) * 7', '45 - 13 = 32\n32 * 7 = 224\nFINAL: 224'),
+    ('73 * 84 - 67', '73 * 84 = 73 * 80 + 73 * 4\n73 * 80 = 5840\n73 * 4 = 292\n5840 + 292 = 6132\n'
+                     '6132 - 67 = 6065\nFINAL: 6065'),
+]</code></pre>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Variation (one change)</th><th class="num">All</th><th class="num">Hard</th><th class="num">&Delta;</th><th class="num">Discordant</th><th class="num">p</th><th class="num">Sampled</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><strong>Round-3 warm start (final model)</strong></td><td class="num">99.67%</td><td class="num">99%</td><td class="num">+1.00</td><td class="num">3 / 0</td><td class="num">0.25</td><td class="num">99.08%</td></tr>
+    <tr><td>Round-3 warm start, seed 1</td><td class="num">99.00%</td><td class="num">97%</td><td class="num">+0.33</td><td class="num">3 / 2</td><td class="num">1.00</td><td class="num">98.42%</td></tr>
+    <tr><td>Round-3 warm start, seed 2</td><td class="num">99.67%</td><td class="num">99%</td><td class="num">+1.00</td><td class="num">3 / 0</td><td class="num">0.25</td><td class="num">99.40%</td></tr>
+    <tr><td>Round-3 warm start, seed 3</td><td class="num">99.67%</td><td class="num">99%</td><td class="num">+1.00</td><td class="num">3 / 0</td><td class="num">0.25</td><td class="num">99.25%</td></tr>
+    <tr><td>Round 3, tens product as one-digit product times 10</td><td class="num">99.33%</td><td class="num">98%</td><td class="num">+0.67</td><td class="num">3 / 1</td><td class="num">0.62</td><td class="num">99.15%</td></tr>
+    <tr><td>Round 3, tens product as one-digit facts</td><td class="num">99.00%</td><td class="num">98%</td><td class="num">+0.33</td><td class="num">3 / 2</td><td class="num">1.00</td><td class="num">98.79%</td></tr>
+    <tr><td>Round 3, one-digit facts after the header</td><td class="num">99.00%</td><td class="num">98%</td><td class="num">+0.33</td><td class="num">3 / 2</td><td class="num">1.00</td><td class="num">98.67%</td></tr>
+    <tr><td>Round 3, one-digit facts and split subtraction</td><td class="num">98.33%</td><td class="num">95%</td><td class="num">&minus;0.33</td><td class="num">3 / 4</td><td class="num">1.00</td><td class="num">98.29%</td></tr>
+    <tr><td>Round 3, subtraction through the last two digits</td><td class="num">98.67%</td><td class="num">96%</td><td class="num">+0.00</td><td class="num">4 / 4</td><td class="num">1.00</td><td class="num">98.38%</td></tr>
+    <tr><td>Round 3, one-digit facts, last-two-digit subtraction</td><td class="num">98.33%</td><td class="num">97%</td><td class="num">&minus;0.33</td><td class="num">4 / 5</td><td class="num">1.00</td><td class="num">98.50%</td></tr>
+    <tr><td>Round 3, half of a * b - c left out of SFT</td><td class="num">98.67%</td><td class="num">96%</td><td class="num">+0.00</td><td class="num">3 / 3</td><td class="num">1.00</td><td class="num">98.29%</td></tr>
+    <tr><td>Round 1 collected with a few-shot prompt</td><td class="num">99.00%</td><td class="num">98%</td><td class="num">+0.33</td><td class="num">3 / 2</td><td class="num">1.00</td><td class="num">98.69%</td></tr>
+    <tr><td>Few-shot round 1, seed 1</td><td class="num">99.33%</td><td class="num">98%</td><td class="num">+0.67</td><td class="num">3 / 1</td><td class="num">0.62</td><td class="num">98.81%</td></tr>
+    <tr><td>Few-shot round 1, seed 2</td><td class="num">99.00%</td><td class="num">97%</td><td class="num">+0.33</td><td class="num">3 / 2</td><td class="num">1.00</td><td class="num">98.58%</td></tr>
+    <tr><td>Few-shot round 1, seed 3</td><td class="num">99.33%</td><td class="num">98%</td><td class="num">+0.67</td><td class="num">3 / 1</td><td class="num">0.62</td><td class="num">98.58%</td></tr>
+    <tr><td>Few-shot round 1 only (GRPO from its SFT)</td><td class="num">99.00%</td><td class="num">97%</td><td class="num">+0.33</td><td class="num">3 / 2</td><td class="num">1.00</td><td class="num">98.96%</td></tr>
+    <tr><td>Another random seed (1)</td><td class="num">98.67%</td><td class="num">96%</td><td class="num">+0.00</td><td class="num">2 / 2</td><td class="num">1.00</td><td class="num">98.04%</td></tr>
+    <tr><td>Another random seed (2)</td><td class="num">98.33%</td><td class="num">95%</td><td class="num">&minus;0.33</td><td class="num">2 / 3</td><td class="num">1.00</td><td class="num">98.35%</td></tr>
+    <tr><td>Another random seed (3)</td><td class="num">98.67%</td><td class="num">96%</td><td class="num">+0.00</td><td class="num">2 / 2</td><td class="num">1.00</td><td class="num">97.96%</td></tr>
+    <tr><td>Sequence-mean loss (original GRPO)</td><td class="num">99.33%</td><td class="num">98%</td><td class="num">+0.67</td><td class="num">2 / 0</td><td class="num">0.50</td><td class="num">98.77%</td></tr>
+    <tr><td>Sequence-mean loss, seed 1</td><td class="num">98.00%</td><td class="num">94%</td><td class="num">&minus;0.67</td><td class="num">2 / 4</td><td class="num">0.69</td><td class="num">97.65%</td></tr>
+    <tr><td>Sequence-mean loss, seed 2</td><td class="num">98.33%</td><td class="num">96%</td><td class="num">&minus;0.33</td><td class="num">2 / 3</td><td class="num">1.00</td><td class="num">98.10%</td></tr>
+    <tr><td>Sequence-mean loss, seed 3</td><td class="num">98.33%</td><td class="num">96%</td><td class="num">&minus;0.33</td><td class="num">2 / 3</td><td class="num">1.00</td><td class="num">98.19%</td></tr>
+    <tr><td>No warm start (GRPO from the frozen model)</td><td class="num">52.33%</td><td class="num">6%</td><td class="num">&minus;46.33</td><td class="num">0 / 139</td><td class="num">0.00</td><td class="num">53.62%</td></tr>
+    <tr><td>Warm start without decomposition (round 1)</td><td class="num">94.67%</td><td class="num">84%</td><td class="num">&minus;4.00</td><td class="num">3 / 15</td><td class="num">0.01</td><td class="num">93.77%</td></tr>
+    <tr><td>500 GRPO steps instead of 250</td><td class="num">99.00%</td><td class="num">97%</td><td class="num">+0.33</td><td class="num">2 / 1</td><td class="num">1.00</td><td class="num">98.65%</td></tr>
+    <tr><td>500 GRPO steps, seed 1</td><td class="num">97.67%</td><td class="num">94%</td><td class="num">&minus;1.00</td><td class="num">2 / 5</td><td class="num">0.45</td><td class="num">97.75%</td></tr>
+    <tr><td>500 GRPO steps, seed 2</td><td class="num">98.67%</td><td class="num">96%</td><td class="num">+0.00</td><td class="num">2 / 2</td><td class="num">1.00</td><td class="num">98.27%</td></tr>
+    <tr><td>Keep zero-variance groups, no skipping</td><td class="num">97.67%</td><td class="num">94%</td><td class="num">&minus;1.00</td><td class="num">2 / 5</td><td class="num">0.45</td><td class="num">97.79%</td></tr>
+    <tr><td>KL penalty to the frozen model, &beta; = 0.02</td><td class="num">98.67%</td><td class="num">96%</td><td class="num">+0.00</td><td class="num">2 / 2</td><td class="num">1.00</td><td class="num">97.96%</td></tr>
+    <tr><td>Partial credit for trailing digits</td><td class="num">98.00%</td><td class="num">95%</td><td class="num">&minus;0.67</td><td class="num">2 / 4</td><td class="num">0.69</td><td class="num">97.85%</td></tr>
+    <tr><td>Starter LoRA (rank 8 on q, v); SFT redone</td><td class="num">98.67%</td><td class="num">96%</td><td class="num">+0.00</td><td class="num">3 / 3</td><td class="num">1.00</td><td class="num">97.83%</td></tr>
+    <tr><td>Group size 4 (64 questions per step)</td><td class="num">98.33%</td><td class="num">95%</td><td class="num">&minus;0.33</td><td class="num">2 / 3</td><td class="num">1.00</td><td class="num">98.04%</td></tr>
+    <tr><td>Group size 32 (8 questions per step)</td><td class="num">98.33%</td><td class="num">96%</td><td class="num">&minus;0.33</td><td class="num">2 / 3</td><td class="num">1.00</td><td class="num">98.08%</td></tr>
+    <tr><td>Sampling temperature 1.3</td><td class="num">98.67%</td><td class="num">96%</td><td class="num">+0.00</td><td class="num">1 / 1</td><td class="num">1.00</td><td class="num">98.21%</td></tr>
+    <tr><td>Learning rate 5e-5</td><td class="num">98.33%</td><td class="num">95%</td><td class="num">&minus;0.33</td><td class="num">2 / 3</td><td class="num">1.00</td><td class="num">98.12%</td></tr>
+  </tbody>
+</table>
+</div>
+<p class="table-note">Table 5. Controlled variations of the GRPO recipe, against GRPO from the round-2 warm start (98.67% greedy, 98.31% sampled). &Delta;: change in overall greedy validation accuracy (points). Discordant: questions only the variant / only the reference answers correctly; p: exact McNemar test. Sampled: mean accuracy of 16 replies per validation question at temperature 1.</p>
+
+<h3>Do decoding settings change the score?</h3>
+
+<p>For the final model the repetition penalty in the checkpoint's defaults costs one question (99.33% against 99.67% greedy), but the length cap matters far more: its a * b - c replies average 77 tokens, so the starter's cap of 64 new tokens cuts most of them off (84.67% overall, 8% on a * b - c). Our script uses the competition's limit of 128, which no reply reaches (at most 84 tokens on the test set).</p>
+
+<p class="code-file">predict.py</p>
+<pre><code>    adapter = None if a.adapter == 'none' else a.adapter
+    model, tok = load_model(a.dtype, adapter=adapter)
+    n_lora = sum(v.numel() for k, v in model.named_parameters() if 'lora_' in k)
+    print(f'Adapter: {adapter}  LoRA parameters: {n_lora:,} (limit {CAP:,})  dtype: {a.dtype}  prompt: {PROMPT}')
+    assert n_lora &lt;= CAP
+
+    rows = load_rows(a.data)
+    texts = generate(model, tok, [r['expression'] for r in rows], prompt=PROMPT, batch_size=a.batch)
+    preds = [parse_answer(t) for t in texts]</code></pre>
+
+<h2>Where does the model still succeed and fail?</h2>
+
+<p>Table 6 shows typical replies. The frozen model answers without working and ignores precedence; the round-1 model works step by step but writes two-digit products in one step; the round-2 model splits the product but chains the operations on one line, where a carry or a borrow goes wrong; the final model writes one operation per line on all 100 test a * b - c questions (89 split the product; the other 11 have b ending in 0) and keeps replies short (30 tokens on average, at most 84 on the test set).</p>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Model</th><th>Question</th><th>Reply (lines separated by /)</th><th>Result</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>Frozen</td><td>(25 - 19) * 6</td><td>FINAL: 30</td><td>wrong (36): no working</td></tr>
+    <tr><td>SFT round 1</td><td>47 * 76 - 57</td><td>47 * 76 = 3532 / 3532 - 57 = 3475 / FINAL: 3475</td><td>wrong (3515): product</td></tr>
+    <tr><td>Round 2 + GRPO</td><td>63 * 73 - 16</td><td>63 * 73 = 63 * 70 + 63 * 3 = 4410 + 189 = 4609 / 4609 - 16 = 4593 / FINAL: 4593</td><td>wrong (4583): carry</td></tr>
+    <tr><td>Final</td><td>63 * 73 - 16</td><td>63 * 73 = 63 * 70 + 63 * 3 / 63 * 70 = 4410 / 63 * 3 = 189 / 4410 + 189 = 4599 / 4599 - 16 = 4583 / FINAL: 4583</td><td>correct</td></tr>
+    <tr><td>Round 2 + GRPO</td><td>19 * 31 - 69</td><td>19 * 31 = 19 * 30 + 19 * 1 = 570 + 19 = 589 / 589 - 69 = 510 / FINAL: 510</td><td>wrong (520): borrow</td></tr>
+    <tr><td>Final</td><td>19 * 31 - 69</td><td>19 * 31 = 19 * 30 + 19 * 1 / 19 * 30 = 570 / 19 * 1 = 19 / 570 + 19 = 589 / 589 - 69 = 520 / FINAL: 520</td><td>correct</td></tr>
+    <tr><td>Final</td><td>78 * 97 - 68</td><td>78 * 97 = 78 * 90 + 78 * 7 / 78 * 90 = 6820 / 78 * 7 = 546 / 6820 + 546 = 7366 / 7366 - 68 = 7298 / FINAL: 7298</td><td>wrong (7498): tens product</td></tr>
+  </tbody>
+</table>
+</div>
+<p class="table-note">Table 6. Representative validation replies (verbatim).</p>
+
+<p>Its one validation error is a tens product (78 * 90 = 6820 in 78 * 97 - 68). The errors are systematic: the four seeds of the final recipe make 6 errors on 3 questions (3 tens products, 3 subtractions), and 78 * 97 - 68 is missed by all 22 GRPO runs from the round-2 and final warm starts; of the other round-3 runs in Table 5, only the three that split the subtraction answer it.</p>
+
+<p>The model also knows training questions better than new ones. Greedy, it answers all 300 training a * b - c questions correctly (so does the round-2 model) but 49 of 50 on validation. Sampled at temperature 1, its replies to them are right 99.46% of the time on training questions, against about 95% on validation, and wrong tens products, as common as wrong subtractions on validation (17 of 800 replies each), almost never occur on training questions (1 of 4,800). It has partly memorized the 300 training products instead of learning two-digit multiplication.</p>
+
+<h2>How did it score on the hidden test set?</h2>
+
+<p>We submitted the final model's predictions (submission.csv, produced by predict.py). It scored 97.78% on the public leaderboard (30% of the test set, 180 questions) and 99.29% on the private leaderboard (420 questions). The round-2 model, submitted before round 3, scored 97.22% public (98.33% private), and the best few-shot seed 98.89% public and 99.29% private. Our first pipeline (GRPO with TRL from the frozen model, few-shot prompt; trl_colab/) reached 98.33% on validation, 97.22% public and 96.43% private. With 180 questions, one question is 0.56 points, so we used the public score only to check the submission and chose the model on validation.</p>
+
+<h2>What lessons carry over?</h2>
+
+<ol>
+  <li><strong>Check that GRPO has a signal before tuning it.</strong> The fraction of groups with any reward variance predicts whether a run can learn. The supplied baseline spent two thirds of its samples on groups that gave no gradient; tuning its learning rate or KL penalty could not fix that.</li>
+  <li><strong>A small model knows more than its greedy answer shows.</strong> The frozen model rarely shows working, yet among its sampled replies are correct, cleanly formatted solutions for most questions. Filtering those with the training labels and fine-tuning on them was the cheapest and largest single gain.</li>
+  <li><strong>The form of the computation matters more than the optimizer.</strong> Writing one product as two one-digit products turned the hardest template from 60% into 88% before any RL, and writing one operation per line cut the errors of four GRPO seeds from 17 to 6. RL made each format reliable but did not discover it: from the round-1 model, GRPO kept multiplying in one step.</li>
+  <li><strong>Find the failing step, not just the failing question.</strong> Checking every step of every wrong reply, and asking the failing steps on their own, showed that the round-2 model knew most of the products and sums it got wrong; the errors came from chaining several operations on one line. That diagnosis, not tuning, gave the last point.</li>
+  <li><strong>Spend RL compute where there is signal.</strong> Even from the warm start, most groups have no reward variance. Dropping them before the backward pass and skipping solved questions halved the training time, and accuracy did not suffer (Table 5). Creating more signal is another matter: holding questions out of SFT gave GRPO more of it and cost accuracy.</li>
+  <li><strong>Treat decoding settings and numerics as part of the model.</strong> Checkpoint defaults can leak into &ldquo;greedy&rdquo; decoding, a 64-token cap would cut off our longest replies, and bf16 and fp32 disagree on a few predictions, so the submission script pins every setting and runs in fp32.</li>
+</ol>
+
+<p><strong>Limitations:</strong> Most variations use one seed, and seeds of one recipe differ by up to four validation questions, so Table 5 cannot rank changes smaller than that. The decompositions target one template whose structure we knew from the training data, and we chose round 3 after reading validation errors; a harder or more varied test set would need a more general way to discover such strategies. The final model's remaining errors are tens products and borrows that it gets right on training questions but not on some new ones.</p>
+
+<h2>References</h2>
+
+<ol>
+  <li>Qwen Team. Qwen2.5 technical report. arXiv:2412.15115, 2024.</li>
+  <li>E. J. Hu, Y. Shen, P. Wallis, Z. Allen-Zhu, Y. Li, S. Wang, L. Wang, W. Chen. LoRA: Low-rank adaptation of large language models. ICLR, 2022.</li>
+  <li>Z. Shao, P. Wang, Q. Zhu, R. Xu, J. Song, X. Bi, H. Zhang, M. Zhang, Y. K. Li, Y. Wu, D. Guo. DeepSeekMath: Pushing the limits of mathematical reasoning in open language models. arXiv:2402.03300, 2024.</li>
+  <li>Z. Yuan, H. Yuan, C. Li, G. Dong, K. Lu, C. Tan, C. Zhou, J. Zhou. Scaling relationship on learning mathematical reasoning with large language models. arXiv:2308.01825, 2023.</li>
+  <li>E. Zelikman, Y. Wu, J. Mu, N. D. Goodman. STaR: Bootstrapping reasoning with reasoning. NeurIPS, 2022.</li>
+  <li>Q. Yu et al. DAPO: An open-source LLM reinforcement learning system at scale. arXiv:2503.14476, 2025.</li>
+  <li>Z. Liu, C. Chen, W. Li, P. Qi, T. Pang, C. Du, W. S. Lee, M. Lin. Understanding R1-Zero-like training: A critical perspective. arXiv:2503.20783, 2025.</li>
+  <li>S. Bae, J. Hong, M. Y. Lee, H. Kim, J. Nam, D. Kwak. Online difficulty filtering for reasoning oriented reinforcement learning. arXiv:2504.03380, 2025.</li>
+  <li>L. von Werra et al. TRL: Transformer reinforcement learning. github.com/huggingface/trl, 2020.</li>
+  <li>J. Schulman and Thinking Machines Lab. LoRA without regret. Thinking Machines Lab: Connectionism, 2025. thinkingmachines.ai/blog/lora</li>
+  <li>Q. McNemar. Note on the sampling error of the difference between correlated proportions or percentages. Psychometrika 12(2):153-157, 1947.</li>
+  <li>J. Li et al. QuestA: Expanding reasoning capacity in LLMs via question augmentation. arXiv:2507.13266, 2025.</li>
+  <li>Course starter kit (baseline.py, reward.py): supplied GRPO baseline and the answer parser, used unchanged. Code was written with the help of Claude Code (Anthropic, Claude Opus 5.5) as a coding assistant; all runs, numbers and design decisions were checked by us.</li>
+</ol>
