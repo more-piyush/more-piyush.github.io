@@ -1,0 +1,430 @@
+<p>An exact, multi-seed replication of a mixed-precision fine-tuning result for DistilBERT, and the updates that rounding throws away. The code is at <a href="https://github.com/more-piyush/distilbert-precision-study">github.com/more-piyush/distilbert-precision-study</a>.</p>
+
+<p>Training in 16-bit precision is faster and uses less memory than training in float32. It is usually presented as free: accuracy should not change. A widely read tutorial by Raschka [9] reports something stronger. Fine-tuning DistilBERT on movie reviews reached 89.92% test accuracy in float32 but 92.15% in float16 mixed precision, and the author suggests that the noise of low precision acts as a regularizer. The tutorial reports one run per setting, all with the same random seed. It also shows pure float16 training failing with a NaN loss, while pure bfloat16 works.</p>
+
+<p><strong>Research question.</strong> Does low precision improve generalization when we fine-tune a pretrained transformer, or is the reported gain within seed-to-seed noise? And when, and why, does pure 16-bit training break?</p>
+
+<p><strong>Approach.</strong> Our baseline is an exact replication of the tutorial: its data split, tokenization, training loop, hyperparameters and seed, rebuilt from its published code. We then repeat every setting over five seeds, add pure 16-bit modes that isolate how weights are rounded, and track overfitting over training (51 runs). To explain what we find, we run three extension studies in a cheaper controlled setting (180 runs), varying the learning rate and the amount of training data.</p>
+
+<p><strong>Findings.</strong></p>
+
+<ol>
+  <li><strong>We reproduce the tutorial's runs.</strong> With its seed, our float16 mixed, bfloat16 mixed and pure bfloat16 runs match its accuracy to within 0.2 points, and its float16 run diverges as ours does.</li>
+  <li><strong>The gain does not survive repeated seeds.</strong> Over 5 seeds, float16 mixed precision differs from float32 by −0.15 points (95% CI [−1.18, +0.88]) and bfloat16 mixed by +0.21 ([−0.79, +1.20]). The tutorial's seed happens to be float32's weakest, so a single run with it favors 16-bit. Float64 and TF32 runs, which involve no 16-bit rounding, scatter around float32 just as much.</li>
+  <li><strong>There is no sign of regularization.</strong> The mixed modes overfit as much as float32, and their difference from float32 does not grow over the epochs.</li>
+  <li><strong>Pure bfloat16 differs, because rounding discards updates.</strong> A step leaves 96% of its weights unchanged. In the controlled setting this makes it collapse to near chance (54.4%) at a learning rate of 2×10<sup>−6</sup>, while at the tutorial's learning rate it slightly helps, an advantage that shrinks to +0.15 points ([−0.25, +0.56]) once float32 uses a tuned learning rate. Stochastic rounding or a float32 copy of the weights removes both effects.</li>
+  <li><strong>Pure float16 fails because of the optimizer, not the weights.</strong> It diverges in every run when Adam keeps its moments and computes its update in float16, and trains normally when both are float32.</li>
+</ol>
+
+<h2>What does earlier work say about 16-bit training?</h2>
+
+<p><strong>Mixed precision.</strong> Micikevicius et al. [6] train with float16 arithmetic, keep a float32 copy of the weights to accumulate updates, and scale the loss so that small gradients do not underflow. Kalamkar et al. [3] study bfloat16, which keeps the exponent range of float32 but has only 7 stored significand bits, and find that it trains a wide range of models without changes to hyperparameters.</p>
+
+<p><strong>Pure 16-bit training and rounding.</strong> Gupta et al. [2] showed that 16-bit fixed-point training works with stochastic rounding. Closest to our work, Zamirai et al. [11] show that nearest rounding of bfloat16 weights often cancels small updates and degrades accuracy, and that stochastic rounding or Kahan summation repairs it. We do not claim this mechanism as new. We use it to explain the one consistent difference in the replication, and add how it depends on the learning rate, the regime where lost updates help, and a test of whether that help is regularization or a poorly tuned baseline.</p>
+
+<p><strong>Noise as a regularizer, and noise in the evaluation.</strong> Added gradient noise can improve the training of deep networks [8], so the tutorial's explanation is plausible. But Dodge et al. [1] and Mosbach et al. [7] show that fine-tuning BERT-style models varies considerably with the random seed alone. A difference between two single runs is therefore weak evidence.</p>
+
+<h2>How do you replicate a tutorial's result exactly?</h2>
+
+<p><strong>Data.</strong> We fine-tune DistilBERT [10] for binary sentiment classification on IMDb [5]. We rebuilt the tutorial's split from the original archive with its procedure: all 50,000 reviews in file order, without duplicate removal, shuffled once with a fixed seed into 35,000 training, 5,000 validation and 10,000 test reviews. Reviews are cut at 512 tokens and padded to the longest review in each split, which is also 512. Our token IDs are identical to those of the tutorial's tokenizer call.</p>
+
+<p class="code-file">prepare_tutorial_data.py</p>
+<pre><code>What the tutorial's local_dataset_utilities.py does, and how it is reproduced here:
+  1. Read aclImdb/{test,train}/{pos,neg}, in that order, files sorted by name.
+  2. "Shuffle" with df.reindex(np.random.permutation(df.index)). Every row's index is 0 there
+     (rows are concatenated with ignore_index=False), so this returns the rows unchanged.
+  3. df.sample(frac=1, random_state=1): train = first 35,000, val = next 5,000, test = last 10,000.
+  4. Tokenize each split with padding=True over the whole split and truncation at 512 tokens,
+     so every review is padded to the longest one in its split.
+No duplicate removal: the tutorial keeps all 50,000 reviews.</code></pre>
+
+<p class="code-file">prepare_tutorial_data.py</p>
+<pre><code>    df = read_reviews(archive)
+    df = df.sample(frac=1, random_state=1).reset_index()   # step 3, as in the tutorial
+    parts = {"train": df.iloc[:35_000], "val": df.iloc[35_000:40_000], "test": df.iloc[40_000:]}</code></pre>
+
+<p><strong>Training.</strong> We follow its loop step by step: PyTorch's Adam [4] at a constant learning rate of 5×10<sup>−5</sup> without weight decay, shuffled batches of 12 with the incomplete last batch dropped, 3 epochs (8,748 steps), and the loss computed by the model. Attention is the plain ("eager") implementation of the tutorial's Transformers version. Test accuracy is on the first 9,996 test reviews, as its data loader yields. The tutorial ran each precision through Lightning Fabric; we implemented each setting in plain PyTorch with the same operations (Table 1, last column). Fabric's "16-true" and "bf16-true" cast the whole model to 16 bits before creating the optimizer, so Adam's moments are 16-bit too; these are our "naive" modes.</p>
+
+<p class="code-file">tutorial.py</p>
+<pre><code>The loop follows the tutorial's float32-regular.py step by step (Raschka 2023, LLM-finetuning-scripts,
+conventional/distilbert-movie-review/mixed-precision-experiment), in plain PyTorch instead of Lightning Fabric:
+  data      its exact split (prepare_tutorial_data.py): 35,000 / 5,000 / 10,000 reviews, padded to 512 tokens
+  model     distilbert-base-uncased with eager attention, the only kind its Transformers 4.28 had
+  seed      torch.manual_seed(seed) once; it sets the classifier's initial weights and the shuffling
+  training  torch.optim.Adam, lr 5e-5, batch 12, shuffle, drop_last, 3 epochs (8,748 steps), loss from the model
+  test      after training, batch 12 with drop_last: the first 9,996 test reviews
+Precision modes and the Fabric setting each one reproduces:
+  fp32 (32-true, matmul precision "highest")   fp32-tf32 (32-true, "high")   fp64 (64-true)
+  fp16-mixed (16-mixed, with loss scaling)      bf16-mixed (bf16-mixed)
+  fp16-naive (16-true)   bf16-naive (bf16-true): the model is cast to 16 bits, so Adam's moments are 16-bit too</code></pre>
+
+<p class="code-file">tutorial.py</p>
+<pre><code>    loader = torch.utils.data.DataLoader(range(n_train), batch_size=a.batch_size, shuffle=True, drop_last=True)
+    ...
+        for idx in loader:
+            x, m, y = batch(data, "train", idx.to(dev))
+            with ctx():
+                out = model(input_ids=x, attention_mask=m, labels=y)
+            zero()
+            scaler.scale(out.loss.float()).backward()</code></pre>
+
+<p><strong>Seeds.</strong> The tutorial sets one seed, 123, which fixes the classifier's initial weights and the order of reviews. We ran seed 123 and four more (0–3), with all precision modes sharing each seed. Float64 and float32 with TF32 (a reduced-precision multiplication mode of NVIDIA GPUs, which the tutorial enables with matrix-multiply precision "high") ran for seeds 123, 0 and 1 only, because float64 is slow. After every epoch we record test accuracy and the gap between training and validation accuracy, and during training the share of weights a step leaves unchanged.</p>
+
+<p class="code-file">tutorial.py</p>
+<pre><code>    torch.backends.cuda.matmul.allow_tf32 = name == "fp32-tf32"   # torch 2.0's default was "highest" (off)
+    torch.backends.cudnn.allow_tf32 = name == "fp32-tf32"</code></pre>
+
+<h2>What exactly changes between precision modes?</h2>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Mode</th><th>Weights</th><th>Matrix products</th><th>Adam moments</th><th>Weight update</th><th>Tutorial</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>float32 (baseline)</td><td>float32</td><td>float32</td><td>float32</td><td>float32</td><td>32-true</td></tr>
+    <tr><td>float16 mixed</td><td>float32</td><td>float16, loss scaling</td><td>float32</td><td>float32</td><td>16-mixed</td></tr>
+    <tr><td>bfloat16 mixed</td><td>float32</td><td>bfloat16</td><td>float32</td><td>float32</td><td>bf16-mixed</td></tr>
+    <tr><td>pure bfloat16</td><td>bfloat16</td><td>bfloat16</td><td>float32</td><td>round to nearest</td><td>–</td></tr>
+    <tr><td>&nbsp;+ stochastic rounding</td><td>bfloat16</td><td>bfloat16</td><td>float32</td><td>round stochastically</td><td>–</td></tr>
+    <tr><td>&nbsp;+ float32 copy</td><td>bfloat16</td><td>bfloat16</td><td>float32</td><td>accumulate in float32</td><td>–</td></tr>
+    <tr><td>pure float16</td><td>float16</td><td>float16, no loss scaling</td><td>float32</td><td>round to nearest</td><td>–</td></tr>
+    <tr><td>naive bfloat16</td><td>bfloat16</td><td>bfloat16</td><td>bfloat16</td><td>round to nearest</td><td>bf16-true</td></tr>
+    <tr><td>naive float16</td><td>float16</td><td>float16, no loss scaling</td><td>float16</td><td>round to nearest</td><td>16-true</td></tr>
+  </tbody>
+</table>
+</div>
+<p class="table-note">Table 1. Precision modes. The three pure bfloat16 modes in the middle block differ only in how an updated weight is stored. The last column names the tutorial's Lightning Fabric setting; modes without one are our additions.</p>
+
+<p class="code-file">precision.py</p>
+<pre><code>@dataclass(frozen=True)
+class Mode:
+    weights: torch.dtype            # dtype the model's weights are held and multiplied in
+    autocast: torch.dtype = None    # mixed precision: float32 weights, 16-bit matrix multiplies
+    rounding: str = "nearest"       # how an updated weight returns to its dtype: nearest | stochastic | master
+    torch_adam: bool = False        # plain torch.optim.Adam: its moments are 16-bit too
+
+
+F32, F16, B16 = torch.float32, torch.float16, torch.bfloat16
+MODES = {
+    "fp32":        Mode(F32),
+    "fp16-mixed":  Mode(F32, autocast=F16),             # with loss scaling
+    "bf16-mixed":  Mode(F32, autocast=B16),
+    # pure 16-bit weights; Adam's moments stay float32 in the next four
+    "bf16-true":   Mode(B16),
+    "bf16-sr":     Mode(B16, rounding="stochastic"),    # fix 1: stochastic rounding, no extra weight copy
+    "bf16-master": Mode(B16, rounding="master"),        # fix 2: keep a float32 master copy
+    "fp16-true":   Mode(F16),
+    # everything 16-bit, as in `model.half()` + torch.optim.Adam
+    "bf16-naive":  Mode(B16, torch_adam=True),
+    "fp16-naive":  Mode(F16, torch_adam=True),
+}</code></pre>
+
+<h3>How do you isolate the rounding step?</h3>
+
+<p>We wrote an Adam implementation that computes every update in float32 and changes only how the result is stored (Table 1, middle blocks). The naive modes instead apply PyTorch's own Adam to a 16-bit model, as the tutorial does. Comparing the two separates the effect of the weights from that of the optimizer, whose state and update arithmetic are then 16-bit.</p>
+
+<p class="code-file">precision.py</p>
+<pre><code>class FlatAdam(torch.optim.Optimizer):
+    """Adam with float32 moments and float32 update arithmetic, for any weight dtype."""
+    ...
+    @torch.no_grad()
+    def step(self, closure=None):
+        self.t += 1
+        b1, b2 = self.betas
+        lr = self.param_groups[0]["lr"] / (1 - b1 ** self.t)
+        # in chunks, so temporary buffers stay small and do not distort the memory comparison
+        for i in range(0, self.flat.numel(), self.CHUNK):
+            c = slice(i, i + self.CHUNK)
+            g, m, v, w = self.g[c].float(), self.m[c], self.v[c], self.flat[c]
+            m.lerp_(g, 1 - b1)
+            v.mul_(b2).addcmul_(g, g, value=1 - b2)
+            denom = (v / (1 - b2 ** self.t)).sqrt_().add_(self.eps)
+            if self.rounding == "master":
+                w.copy_(self.master[c].addcdiv_(m, denom, value=-lr))
+            elif w.dtype == F32:
+                w.addcdiv_(m, denom, value=-lr)
+            else:
+                new = w.float().addcdiv_(m, denom, value=-lr)
+                w.copy_(stochastic_round_bf16(new, self.gen) if self.rounding == "stochastic" else new)</code></pre>
+
+<h3>How does stochastic rounding keep small updates?</h3>
+
+<p>A bfloat16 number is a float32 number without its last 16 bits. We add a random 16-bit integer to the float32 bits and then drop the last 16. The value moves to one of its two neighbors with probability proportional to closeness, so rounding is correct on average: an update of one tenth of the spacing moves the weight about once in ten steps instead of never.</p>
+
+<p class="code-file">precision.py</p>
+<pre><code>def stochastic_round_bf16(x, generator=None):
+    """Round float32 to one of its two bfloat16 neighbours, with probability set by distance.
+
+    bfloat16 is float32 without the low 16 bits, so adding a random 16-bit integer to the raw
+    bits and then dropping the low 16 rounds away from zero with probability (low bits) / 2^16.
+    The result is unbiased: E[round(x)] = x.
+    """
+    bits = x.view(torch.int32)
+    noise = torch.randint(0, 1 &lt;&lt; 16, bits.shape, device=x.device, dtype=torch.int32, generator=generator)
+    return ((bits + noise) &amp; -65536).view(torch.float32).to(B16)</code></pre>
+
+<h2>How can the experiments be made cheaper without adding confounds?</h2>
+
+<p>A float32 run in the tutorial's setting takes about 20 minutes, too long for sweeps. For the extension studies we use a cheaper setting of about one minute per run, built to remove confounds: exact duplicates and training reviews that also occur in the test set are removed; 2,500 training reviews are held out for validation and 10,000 test reviews are used for testing; reviews are cut or padded to 256 tokens. Training uses 10,000 reviews, 2 epochs and batch size 16 (1,250 steps), with Adam at 5×10<sup>−5</sup> as above. TF32 is disabled so that the float32 baseline is truly 32-bit, and float16 mixed precision is the same in both settings.</p>
+
+<p class="code-file">prepare_data.py</p>
+<pre><code>def imdb():
+    from datasets import load_dataset
+    tr, te = (load_dataset("stanfordnlp/imdb", split=s).to_pandas().drop_duplicates("text") for s in ("train", "test"))
+    tr = tr[~tr.text.isin(set(te.text))]
+    return tr, te</code></pre>
+
+<p class="code-file">train.py</p>
+<pre><code># The float32 baseline must really be float32: no silent TF32 matrix multiplies.
+torch.backends.cuda.matmul.allow_tf32 = False
+torch.backends.cudnn.allow_tf32 = False</code></pre>
+
+<h2>How do you compare precision modes fairly?</h2>
+
+<p><strong>Fair comparison.</strong> (i) Within a seed, all modes share the initial classifier weights, the training data and the order of batches, so we report differences paired by seed with 95% t intervals. (ii) Model, data and number of steps are identical across modes. (iii) Test accuracy is computed once, after the last epoch, and learning rates are selected on validation accuracy only. (iv) For the five comparisons with float32 in each main table we correct p-values with Holm's method. (v) All runs use NVIDIA A100 GPUs; in the controlled setting, speed is measured per training step, without warm-up, validation or logging steps.</p>
+
+<p class="code-file">figures.py</p>
+<pre><code>def paired(df, mode, lr=LR, n=N):
+    t = df[(df.lr == lr) &amp; (df.n == n)].pivot(index="seed", columns="mode", values="test")
+    d = (t[mode] - t["fp32"]).dropna()
+    half = stats.t.ppf(.975, len(d) - 1) * d.std() / len(d) ** .5
+    return {"mode": mode, "lr": lr, "n_train": n, "seeds": len(d), "diff": d.mean(), "low": d.mean() - half,
+            "high": d.mean() + half, "p": stats.ttest_1samp(d, 0).pvalue, "points": d.to_numpy()}
+
+
+def holm(p):
+    order, out, run = np.argsort(p), np.empty(len(p)), 0
+    for rank, i in enumerate(order):
+        run = max(run, min(1, p[i] * (len(p) - rank))); out[i] = run
+    return out</code></pre>
+
+<p><strong>Hypotheses.</strong></p>
+
+<ul>
+  <li><strong>H1</strong>, the tutorial's claim: in its setting, mixed precision beats float32 on most seeds.</li>
+  <li><strong>H2</strong>: if the gain comes from regularization, it grows over the epochs as float32 overfits, and low precision has a smaller gap between training and validation accuracy.</li>
+  <li><strong>H3</strong>: pure bfloat16 gets worse as the learning rate shrinks, because more updates are lost.</li>
+  <li><strong>H4</strong>: if low precision regularizes, it helps most when training data is scarce.</li>
+</ul>
+
+<p>The controlled studies came first: a 15-run pilot checked the code and timing, and H3 and H4 were fixed before the full runs. The replication was added afterwards, with H1 and H2 stated while it ran.</p>
+
+<p><strong>Verification.</strong> Unit tests confirm that our Adam matches PyTorch's over 100 steps, that stochastic rounding only reaches the two neighboring values and is unbiased, and that small updates vanish under nearest rounding but survive both fixes. Evaluating every trained model of the controlled setting again in float32 changed its accuracy by at most 0.09 points, so differences arise in training, not in inference.</p>
+
+<p class="code-file">tests/test_precision.py</p>
+<pre><code>def test_small_updates():
+    """100 Adam steps of about 1e-5 on a weight of 1: lost by nearest rounding, kept by both fixes."""
+    moved = {}
+    for rounding in ("nearest", "stochastic", "master"):
+        flat, grad = torch.ones(50_000, device=DEV, dtype=B16), torch.zeros(50_000, device=DEV, dtype=B16)
+        opt = FlatAdam([torch.nn.Parameter(flat)], flat, grad, 1e-5, rounding)
+        for _ in range(100):
+            grad.fill_(1.0); opt.step()
+        moved[rounding] = 1 - opt.stored.double().mean().item()
+    assert moved["nearest"] == 0, moved
+    assert abs(moved["stochastic"] - 1e-3) &lt; 1e-4 and abs(moved["master"] - 1e-3) &lt; 1e-5, moved</code></pre>
+
+<p class="code-file">train.py</p>
+<pre><code>    # same weights evaluated in float32: separates the effect on training from the effect on inference
+    test32, _ = predict(model.float(), data, "test", a.n_test, None)</code></pre>
+
+<h2>Does the tutorial's result reproduce?</h2>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Mode</th><th class="num">Tutorial</th><th class="num">Ours, seed 123</th><th class="num">Ours, 5 seeds</th><th class="num">Diff. from float32 [95% CI]</th><th class="num">Minutes, tut. / ours</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>float32</td><td class="num">89.92</td><td class="num">90.94</td><td class="num">91.94 ± 0.71</td><td class="num">–</td><td class="num">21.8 / 19.5</td></tr>
+    <tr><td>float32, TF32<sup>a</sup></td><td class="num">92.50</td><td class="num">92.13</td><td class="num">92.10 ± 0.02</td><td class="num">+0.48 [−1.53, +2.49]</td><td class="num">8.1 / 6.7</td></tr>
+    <tr><td>float64<sup>a</sup></td><td class="num">92.14</td><td class="num">92.01</td><td class="num">91.94 ± 0.55</td><td class="num">+0.32 [−1.29, +1.94]</td><td class="num">24.6 / 22.3</td></tr>
+    <tr><td>float16 mixed</td><td class="num">92.15</td><td class="num">92.27</td><td class="num">91.79 ± 0.52</td><td class="num">−0.15 [−1.18, +0.88]</td><td class="num">7.3 / 6.1</td></tr>
+    <tr><td>bfloat16 mixed</td><td class="num">92.61</td><td class="num">92.57</td><td class="num">92.15 ± 0.48</td><td class="num">+0.21 [−0.79, +1.20]</td><td class="num">7.5 / 6.0</td></tr>
+    <tr><td>naive bfloat16</td><td class="num">92.69</td><td class="num">92.52</td><td class="num">92.79 ± 0.21</td><td class="num">+0.85 [+0.19, +1.52]</td><td class="num">5.2 / 4.0</td></tr>
+    <tr><td>naive float16</td><td class="num">50.08</td><td class="num">50.08</td><td class="num">50.08 ± 0.00</td><td class="num">diverged, 5 of 5</td><td class="num">5.2 / –</td></tr>
+    <tr><td>pure bfloat16</td><td class="num">–</td><td class="num">92.54</td><td class="num">92.58 ± 0.61</td><td class="num">+0.64 [−0.62, +1.90]</td><td class="num">– / 4.4</td></tr>
+    <tr><td>&nbsp;+ stochastic rounding</td><td class="num">–</td><td class="num">91.89</td><td class="num">92.21 ± 0.46</td><td class="num">+0.28 [−0.71, +1.26]</td><td class="num">– / 4.5</td></tr>
+    <tr><td>&nbsp;+ float32 copy</td><td class="num">–</td><td class="num">92.56</td><td class="num">92.13 ± 0.55</td><td class="num">+0.20 [−1.05, +1.44]</td><td class="num">– / 4.3</td></tr>
+    <tr><td>pure float16</td><td class="num">–</td><td class="num">92.33</td><td class="num">92.19 ± 0.37</td><td class="num">+0.25 [−0.56, +1.07]</td><td class="num">– / 4.2</td></tr>
+  </tbody>
+</table>
+</div>
+<p class="table-note">Table 2. The tutorial's setting. The tutorial ran each setting once, with seed 123. Our accuracy over 5 seeds is mean ± standard deviation; the difference is paired by seed, with a 95% CI. Minutes are training time on an A100. The last block uses our float32-moment Adam (described above). <sup>a</sup>3 seeds (123, 0, 1).</p>
+
+<h3>Seed 123 reproduces the tutorial</h3>
+
+<p>With the tutorial's seed, our float16 mixed, bfloat16 mixed and naive bfloat16 runs match its results to within 0.2 points (Table 2), and its logs closely (float16 mixed, epoch 3: 97.42% training and 92.28% validation accuracy, against 97.39% and 92.21%). Naive float16 diverged in both, and both score exactly 50.08%, the share of one class in the test set, which suggests that the test sets are the same. Training time and peak memory (within 0.4 GB) also match. Our float32 run with seed 123 reached 90.94%, 1.0 point above the tutorial's 89.92% and the lowest of our five float32 seeds. With this seed alone, we too would report a gain: +1.33 points for float16 mixed and +1.63 for bfloat16 mixed.</p>
+
+<figure>
+  <img src="img/low-precision-regularize/fig5_tutorial.png" alt="Two panels for the tutorial's setting. Left: test accuracy of each precision mode, between about 90 and 93 percent, with blue dots for our other seeds, orange diamonds for our seed 123 and black stars for the tutorial's single runs; the tutorial's float32 star sits lowest, near 89.9 percent. Right: difference from float32 for the same seed, with large dots for means and bars for 95% confidence intervals; every interval except naive bfloat16 crosses zero, and the tutorial's stars sit above 2 points.">
+  <figcaption>Figure 1. The tutorial's setting. Left: test accuracy of each mode; dots are our seeds, diamonds our seed 123, stars the tutorial's single runs (also seed 123). Right: difference from float32 for the same seed; large dots are means, bars 95% CIs, stars the tutorial's differences. Naive float16, which diverges, is left out.</figcaption>
+</figure>
+
+<h2>Does the gain survive more seeds?</h2>
+
+<p>Float16 mixed and bfloat16 mixed each beat float32 on only 1 of 5 seeds; both intervals include zero and exclude the tutorial's differences (+2.23 and +2.69; Table 2, Fig. 1). H1 is not supported. Float64 and float32 with TF32, which involve no 16-bit rounding, scatter around float32 just as much, and the tutorial's float32 run is also the outlier among its own high-precision runs (92.14% and 92.50%). Float32 alone ranges from 90.94% to 92.50% across seeds, as wide as any precision effect in the table. The one consistent difference is naive bfloat16: +0.85 points ([+0.19, +1.52]), higher on all 5 seeds, but not significant after Holm correction over the five comparisons with float32 (p = 0.12).</p>
+
+<h2>Does low precision act as a regularizer over training?</h2>
+
+<figure>
+  <img src="img/low-precision-regularize/fig6_tutorial_epochs.png" alt="Two panels over the three epochs of the tutorial's setting, mean and standard deviation over seeds. Left: test accuracy after each epoch for float32, float16 mixed, bfloat16 mixed, naive bfloat16 and pure bfloat16 with stochastic rounding, all between about 91 and 93 percent with overlapping error bars; naive bfloat16 is highest. Right: training minus validation accuracy, which grows from about −2 points after epoch 1 to about 5 points after epoch 3 for float32 and both mixed modes, and to about 3.4 points for naive bfloat16.">
+  <figcaption>Figure 2. The tutorial's setting over training (mean ± standard deviation over seeds). Left: test accuracy after each epoch. Right: training minus validation accuracy, a measure of overfitting.</figcaption>
+</figure>
+
+<p>If low precision regularized, its advantage should grow as float32 overfits (H2). It does not (Fig. 2). After epoch 3, float32 and both mixed modes reach about 97.4% training accuracy, and the gap between training and validation accuracy is 5.2 points for float32, 5.3 for float16 mixed and 5.0 for bfloat16 mixed. The paired difference of float16 mixed from float32 is +0.39, −0.49 and −0.15 points after the three epochs. H2 is not supported.</p>
+
+<h2>Why does pure bfloat16 behave differently?</h2>
+
+<p><strong>Pure bfloat16 loses updates.</strong> A step of naive bfloat16 leaves 96% of non-embedding weights unchanged, pure bfloat16 with float32 Adam 94%, stochastic rounding 89%, pure float16 62%, and float32, the mixed modes and the float32 copy about 0.1%. Lost updates slow the fitting of the training set: naive bfloat16 ends at 96.4% training accuracy and a gap of only 3.4 points, and reaches the highest test accuracy. Both fixes, which keep the updates, bring it back to float32 (+0.28 and +0.20). So the difference comes from the rounding of the weights, not from 16-bit arithmetic in general. The controlled studies below ask whether it is regularization.</p>
+
+<p class="code-file">train.py</p>
+<pre><code>    # weights outside the embeddings; unused embedding rows would look like "lost" updates
+    keep = torch.cat([torch.full((p.numel(),), "embeddings" not in n) for n, p in model.named_parameters()]).to(dev)
+    ...
+            if diag:   # diagnostic steps are not timed
+                peak = max(peak, torch.cuda.max_memory_allocated())
+                before = stored().clone()
+            old_scale = scaler.get_scale() if diag and scaler.is_enabled() else None
+            scaler.step(opt); scaler.update(); zero()
+            if diag:
+                same = ((stored() == before) &amp; keep).sum().item() / keep.sum().item()
+                if old_scale is not None and scaler.get_scale() &lt; old_scale:
+                    same = None   # overflow: loss scaling skipped this step on purpose
+                    skipped += 1</code></pre>
+
+<h2>Why does pure float16 training diverge?</h2>
+
+<p><strong>Pure float16 fails because of the optimizer.</strong> Naive float16 diverged in all 5 runs, as in the tutorial; in the controlled setting it produced a NaN loss within the first 25 steps for all 5 seeds. The usual explanation is the limited range of float16. Our comparison is more specific: with float16 weights and forward and backward passes but Adam's moments and update computed in float32, all runs trained normally (92.19% here; 0 of 5 divergences in the controlled setting either). The weak point is Adam's division by √v + ε. The default ε = 10<sup>−8</sup> is smaller than half of the smallest positive float16 number (about 6×10<sup>−8</sup>), so it becomes zero, and the running average v of squared gradients also becomes zero when gradients are small. One step of PyTorch's Adam on a float16 weight confirms this: a gradient of 10<sup>−4</sup> gives infinity and a gradient of 0 gives NaN, while ε = 10<sup>−4</sup> avoids both. We did not test whether a larger ε also rescues full training runs. bfloat16 has the range of float32, which explains why naive bfloat16 does not diverge.</p>
+
+<p class="code-file">rounding_check.py</p>
+<pre><code>Part 2: one step of torch.optim.Adam on a float16 weight, for gradients of different sizes.
+...
+for eps in (1e-8, 1e-4):
+    for g in (1e-2, 1e-4, 0.0):
+        p = torch.nn.Parameter(torch.ones(1, dtype=torch.float16)); p.grad = torch.full_like(p, g)
+        torch.optim.Adam([p], lr=5e-5, eps=eps).step()
+        print(f"  float16 torch.optim.Adam, eps {eps:g}, gradient {g:g}: weight 1 -&gt; {p.item()}")</code></pre>
+
+<h2>What happens with ten seeds in a controlled setting?</h2>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Mode</th><th class="num">Test accuracy (%)</th><th class="num">Difference from float32</th><th class="num">Holm p</th><th class="num">Speedup</th><th class="num">Peak memory (GB)</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>float32</td><td class="num">88.81 ± 0.59</td><td class="num">–</td><td class="num">–</td><td class="num">1.0×</td><td class="num">2.59</td></tr>
+    <tr><td>float16 mixed</td><td class="num">88.94 ± 1.06</td><td class="num">+0.13 [−0.70, +0.95]</td><td class="num">1.00</td><td class="num">3.6×</td><td class="num">2.21</td></tr>
+    <tr><td>bfloat16 mixed</td><td class="num">89.06 ± 0.58</td><td class="num">+0.25 [−0.04, +0.53]</td><td class="num">0.33</td><td class="num">3.7×</td><td class="num">2.21</td></tr>
+    <tr><td>pure bfloat16</td><td class="num">89.78 ± 0.44</td><td class="num">+0.96 [+0.67, +1.26]</td><td class="num">0.0002</td><td class="num">4.3×</td><td class="num">1.69</td></tr>
+    <tr><td>&nbsp;+ stochastic rounding</td><td class="num">89.04 ± 0.23</td><td class="num">+0.22 [−0.18, +0.62]</td><td class="num">0.73</td><td class="num">4.0×</td><td class="num">1.69</td></tr>
+    <tr><td>&nbsp;+ float32 copy</td><td class="num">88.79 ± 0.78</td><td class="num">−0.02 [−0.62, +0.57]</td><td class="num">1.00</td><td class="num">4.4×</td><td class="num">1.96</td></tr>
+  </tbody>
+</table>
+</div>
+<p class="table-note">Table 3. Controlled setting: 10,000 training reviews, learning rate 5×10<sup>−5</sup>, 10 seeds. Accuracy is mean ± standard deviation over seeds; the difference is paired by seed, with a 95% CI. Speedup is per training step.</p>
+
+<p>With twice the seeds, the controlled setting repeats the replication's pattern (Table 3). Neither mixed mode differs significantly from float32; single seeds of float16 mixed range from 2.4 points below float32 to 1.8 above. The speedup holds without TF32 in the baseline (3.6–3.7× per step). Pure bfloat16 is again the exception: it beats float32 on all 10 seeds, by 0.96 points, and here the difference is significant. Naive bfloat16 shows a similar gain (+0.82 [+0.34, +1.30], 5 seeds), and both fixes remove it.</p>
+
+<h2>What happens to pure bfloat16 at small learning rates?</h2>
+
+<figure>
+  <img src="img/low-precision-regularize/fig2_learning_rate.png" alt="Two panels over learning rates 2e-6, 5e-6, 2e-5 and 5e-5. Left: test accuracy; float32 and pure bfloat16 with stochastic rounding or a float32 copy stay near 89 to 90 percent, while pure bfloat16 drops to about 54 percent at 2e-6 and 68 percent at 5e-6, near the dashed chance line. Right: share of weights unchanged per step; pure bfloat16 stays above 92 percent and stochastic rounding above 87 percent, while the float32 copy stays near zero.">
+  <figcaption>Figure 3. Learning-rate sweep (5 seeds, mean; error bars are ± one standard deviation). Left: float32 and the two fixes overlap, while pure bfloat16 collapses at small learning rates. Right: share of non-embedding weights that a training step leaves exactly unchanged; for the float32-copy mode this is measured on the float32 copy. float32 lies hidden behind the float32-copy line near zero.</figcaption>
+</figure>
+
+<div class="table-wrap">
+<table>
+  <thead>
+    <tr><th>Mode</th><th class="num">η = 2×10<sup>−6</sup></th><th class="num">5×10<sup>−6</sup></th><th class="num">2×10<sup>−5</sup></th><th class="num">5×10<sup>−5</sup></th></tr>
+  </thead>
+  <tbody>
+    <tr><td>float32</td><td class="num">88.5 ± 0.3</td><td class="num">89.6 ± 0.4</td><td class="num">89.7 ± 0.4</td><td class="num">88.9 ± 0.2</td></tr>
+    <tr><td>pure bfloat16</td><td class="num">54.4 ± 3.3</td><td class="num">68.5 ± 7.2</td><td class="num">88.3 ± 0.4</td><td class="num">89.8 ± 0.4</td></tr>
+    <tr><td>&nbsp;+ stochastic rounding</td><td class="num">88.4 ± 0.4</td><td class="num">89.6 ± 0.4</td><td class="num">90.0 ± 0.3</td><td class="num">89.1 ± 0.3</td></tr>
+    <tr><td>&nbsp;+ float32 copy</td><td class="num">88.4 ± 0.4</td><td class="num">89.5 ± 0.5</td><td class="num">89.9 ± 0.3</td><td class="num">88.9 ± 0.3</td></tr>
+    <tr><td>weights stuck (computed)</td><td class="num">98.1%</td><td class="num">96.1%</td><td class="num">84.7%</td><td class="num">70.0%</td></tr>
+  </tbody>
+</table>
+</div>
+<p class="table-note">Table 4. Test accuracy (%) by learning rate, 5 seeds, mean ± standard deviation. The last row is the share of pretrained non-embedding weights that would stay unchanged in bfloat16 even if every one received a full-size Adam update of ±η.</p>
+
+<p><strong>Small learning rates break pure bfloat16.</strong> At 2×10<sup>−6</sup> it stays near chance, 34 points below float32; at 5×10<sup>−6</sup> it loses 21 points and varies widely between seeds; at 2×10<sup>−5</sup> it still loses 1.4 points ([−2.1, −0.7]). This supports H3. Its training loss barely leaves ln 2 ≈ 0.69, the loss of random guessing (0.693 at the end of training; Fig. 4, left, shows the same at 5×10<sup>−6</sup>). The model is not overfitting or unstable; it is hardly being trained.</p>
+
+<p><strong>Why.</strong> A bfloat16 weight has 8 significant bits, so the gap to the next representable value is between 1/256 and 1/128 of the weight's size. Nearest rounding discards any update smaller than half that gap. An Adam step is typically no larger than the learning rate η, so weights larger than roughly 256–512 times η cannot move. DistilBERT's median weight magnitude is 0.028, and for η = 2×10<sup>−6</sup> that threshold is at most about 0.001. Computed directly from the pretrained weights, 98.1% could not move even with a full-size update (Table 4). In training we measure 99.7%, slightly more because real updates are usually smaller than η.</p>
+
+<p class="code-file">rounding_check.py</p>
+<pre><code>Part 1: share of DistilBERT's pretrained non-embedding weights that would not change if every
+weight received a full-size Adam update of +-lr. Real updates are usually smaller than lr.
+...
+path = sorted(glob.glob("data/*/model/model.safetensors"))[0]
+w = torch.cat([v.float().flatten() for k, v in load_file(path).items() if "embeddings" not in k and "vocab_" not in k])
+print(f"{len(w):,} weights, median |w| = {w.abs().median():.4f}")
+sign = torch.where(torch.rand(len(w), generator=torch.Generator().manual_seed(0)) &lt; .5, -1.0, 1.0)
+for dtype in (torch.bfloat16, torch.float16):
+    s = w.to(dtype)
+    for lr in (2e-6, 5e-6, 2e-5, 5e-5):
+        stuck = ((s.float() + sign * lr).to(dtype) == s).float().mean().item()
+        print(f"  {str(dtype):15s} lr {lr:g}: {100 * stuck:.1f}% unchanged by a full-size update")</code></pre>
+
+<p><strong>Both fixes work, for different reasons.</strong> With stochastic rounding or a float32 copy, accuracy is within about 0.25 points of float32 at every learning rate, and all confidence intervals include zero. Stochastic rounding still leaves 87–99% of the weights unchanged at each step (Fig. 3, right). What matters is therefore not how many weights move but whether small updates are kept on average. It needs 1.69 GB, against 1.96 GB with the float32 copy, for a step about 10% slower.</p>
+
+<h2>Is the gain at the tutorial's learning rate regularization?</h2>
+
+<figure>
+  <img src="img/low-precision-regularize/fig4_learning_curves.png" alt="Two panels of training loss against training step in the controlled setting. Left, at learning rate 5e-6: pure bfloat16 stays flat near ln 2, about 0.69, while float32 and stochastic rounding fall to about 0.22. Right, at learning rate 5e-5: all modes fall, and pure bfloat16 ends slightly higher than float32 in the second epoch.">
+  <figcaption>Figure 4. Training loss in the controlled setting (5 seeds, mean ± standard deviation, smoothed over 100 steps). Left: pure bfloat16 hardly learns at a small learning rate. Right: at the default learning rate it trains well but fits the second epoch less closely. float32 is mostly hidden behind the stochastic-rounding line.</figcaption>
+</figure>
+
+<p>At 5×10<sup>−5</sup>, pure bfloat16 ends with a higher training loss than float32 (0.193 vs. 0.174) and a higher test accuracy, as naive bfloat16 does in the replication. This does look like regularization. But 5×10<sup>−5</sup> is not a good learning rate for float32, which does better at 5×10<sup>−6</sup> and 2×10<sup>−5</sup> (Table 4). When each mode uses the learning rate with the best validation accuracy (5×10<sup>−6</sup> for float32, 5×10<sup>−5</sup> for pure bfloat16), test accuracy is 89.64% vs. 89.79%, a difference of +0.15 ([−0.25, +0.56]). Lost updates appear to make up for a learning rate that is too high; we find no evidence that they beat a tuned float32 baseline.</p>
+
+<h2>Does low precision help more when training data is scarce?</h2>
+
+<figure>
+  <img src="img/low-precision-regularize/fig3_training_size.png" alt="Paired difference in test accuracy from float32 for float16 mixed and bfloat16 mixed at 1,000, 3,000, 10,000 and 20,000 training reviews, with 95% confidence intervals; float16 mixed runs from −0.7 to +0.5 points, every interval includes zero, and the intervals are widest with the least data.">
+  <figcaption>Figure 5. Effect of mixed precision by training-set size in the controlled setting (paired difference from float32, 95% CI). All intervals include zero.</figcaption>
+</figure>
+
+<p>If low precision regularizes, its benefit should grow as data becomes scarce (H4). We see no such trend: the estimates for float16 mixed precision run from −0.7 points with 1,000 reviews to +0.5 with 20,000, and every interval includes zero (Fig. 5). This study is inconclusive rather than negative. With 5 seeds and little data, intervals reach ±3.4 points, so effects of one or two points could go unnoticed.</p>
+
+<h2>So, does low precision regularize?</h2>
+
+<p><strong>Answering the question.</strong> In the tutorial's own setting we reproduce its single runs but not its conclusion: with its seed, mixed precision beats float32 by 1.3–1.6 points, but over five seeds the difference is −0.15 and +0.21 points, and it does not grow as training proceeds. Mixed precision makes fine-tuning about three times faster and lighter, not more accurate. Pure 16-bit training breaks in two separate ways: bfloat16 lacks the resolution to store small weight updates, and float16 lacks the range for Adam's state and update. Both can be repaired without giving up 16-bit weights and arithmetic.</p>
+
+<p><strong>Hypotheses and outcomes.</strong> H1 was not supported: we reproduced the tutorial's accuracies, speedup and float16 failure, but its gain over float32 came from one float32 run. H2 was not supported: the mixed modes overfit as much as float32. H3 was strongly supported. H4 remains open. None of them predicted that the rounding which destroys training at small learning rates would help at the tutorial's learning rate. Had we tested only that learning rate, we would have concluded that pure bfloat16 is simply better.</p>
+
+<p><strong>Practical advice.</strong> For fine-tuning, bfloat16 mixed precision is a safe default. If memory is tight, pure bfloat16 with stochastic rounding saved a further 24% in the controlled setting at no measurable cost. Plain pure bfloat16 is risky because it fails silently: there is no NaN or error, only a model that does not learn. Learning-rate schedules that decay toward zero may push it into this regime late in training, which we did not test.</p>
+
+<p><strong>Limitations.</strong></p>
+
+<ol>
+  <li>We study one model, one dataset and one optimizer.</li>
+  <li>The replication matches the tutorial's data and loop but not its software (PyTorch 2.14 and Transformers 5.25 instead of Fabric with PyTorch 2.0 and Transformers 4.28), and it has only 5 seeds (3 for float64 and TF32) and one learning rate.</li>
+  <li>The learning-rate and data-size effects are measured in the controlled setting, with shorter training and reviews, not in the tutorial's; its sweeps use 5 seeds, too few for effects below about one point in the training-size study.</li>
+  <li>Runs on a GPU are not exactly repeatable: running 14 configurations twice with the same seed changed accuracy by 0.2 points at the median and 1.5 at most. Pairing by seed therefore removes only part of the noise.</li>
+  <li>Our best learning rates come from a grid of four values, and the one selected for pure bfloat16 is the largest, so its true optimum may be higher.</li>
+</ol>
+
+<p><strong>Lessons.</strong> First, repeat seeds before explaining a difference: the tutorial's explanation is reasonable, but the effect it explains did not survive repetition, even with its exact setup. Second, a comparison at one fixed learning rate can favor whichever method that rate happens to suit. Third, separating weight storage from optimizer state turned "16-bit training is unstable" into two specific, fixable causes.</p>
+
+<p><strong>Compute.</strong> The 51 runs of the replication took 6.7 GPU-hours on NVIDIA A100 40 GB GPUs (NYU HPC); the 180 runs of the controlled setting took 2.9, and a 15-run pilot 0.2.</p>
+
+<p><strong>Use of AI tools.</strong> This project was carried out with help from Claude Code.</p>
+
+<h2>References</h2>
+
+<ol>
+  <li>J. Dodge, G. Ilharco, R. Schwartz, A. Farhadi, H. Hajishirzi, N. Smith. Fine-tuning pretrained language models: Weight initializations, data orders, and early stopping. arXiv:2002.06305, 2020.</li>
+  <li>S. Gupta, A. Agrawal, K. Gopalakrishnan, P. Narayanan. Deep learning with limited numerical precision. arXiv:1502.02551, 2015.</li>
+  <li>D. Kalamkar et al. A study of BFLOAT16 for deep learning training. arXiv:1905.12322, 2019.</li>
+  <li>D. P. Kingma, J. Ba. Adam: A method for stochastic optimization. In ICLR, 2015.</li>
+  <li>A. L. Maas, R. E. Daly, P. T. Pham, D. Huang, A. Y. Ng, C. Potts. Learning word vectors for sentiment analysis. In ACL-HLT, 2011.</li>
+  <li>P. Micikevicius et al. Mixed precision training. In ICLR, 2018.</li>
+  <li>M. Mosbach, M. Andriushchenko, D. Klakow. On the stability of fine-tuning BERT: Misconceptions, explanations, and strong baselines. In ICLR, 2021.</li>
+  <li>A. Neelakantan et al. Adding gradient noise improves learning for very deep networks. arXiv:1511.06807, 2015.</li>
+  <li>S. Raschka. Accelerating large language models with mixed-precision techniques. Blog post, May 2023. <a href="https://sebastianraschka.com/blog/2023/llm-mixed-precision-copy.html">https://sebastianraschka.com/blog/2023/llm-mixed-precision-copy.html</a></li>
+  <li>V. Sanh, L. Debut, J. Chaumond, T. Wolf. DistilBERT, a distilled version of BERT: Smaller, faster, cheaper and lighter. arXiv:1910.01108, 2019.</li>
+  <li>P. Zamirai, J. Zhang, C. R. Aberger, C. De Sa. Revisiting BFloat16 training. arXiv:2010.06192, 2020.</li>
+</ol>

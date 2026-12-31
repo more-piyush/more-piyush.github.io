@@ -45,6 +45,14 @@ const DATA = {
 
   blogPosts: [
     {
+      slug: "does-low-precision-regularize",
+      title: "Does Low Precision Regularize?",
+      date: "2026-12-30",
+      excerpt: "An exact, multi-seed replication of a mixed-precision fine-tuning result for DistilBERT: the tutorial's 16-bit gain disappears over five seeds, pure bfloat16 rounding throws away small weight updates, and pure float16 fails because of Adam's state, not the weights.",
+      tags: ["Deep Learning", "Mixed Precision", "Reproducibility"],
+      category: "Technical"
+    },
+    {
       slug: "lora-grpo-arithmetic-reasoning",
       title: "A 0.96M-Parameter LoRA Adapter for Arithmetic Reasoning",
       date: "2026-12-15",
