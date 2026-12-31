@@ -45,6 +45,14 @@ const DATA = {
 
   blogPosts: [
     {
+      slug: "why-intensity-doesnt-work",
+      title: "Why Intensity Doesn't Work",
+      date: "2026-12-31",
+      excerpt: "Intensity driven or process driven: when intensity works, why it can't be sustained, and why intensity driven does not work, from relying on will power and drive to distractions that form their own open loops.",
+      tags: ["Productivity", "Notes"],
+      category: "Non-Technical"
+    },
+    {
       slug: "does-low-precision-regularize",
       title: "Does Low Precision Regularize?",
       date: "2026-12-30",
